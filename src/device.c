@@ -140,7 +140,7 @@ static struct {
     uint32_t ev_seq, ev_lost;
     int64_t ev_last_t;
 
-    volatile uint32_t default_changed;
+    volatile uint32_t watch_flags[2]; /* the default output changed; a device came or went */
     void* watch;
     int32_t rt_service, timer_1ms, power_off;
 
@@ -622,8 +622,8 @@ static int find_device(int capture, const char* want, ma_device_id* id, ma_devic
 }
 
 /* after init: what the device really took (its buffer per wake-up) and what the system adds */
-static void device_latency(ma_device* d, int capture, int32_t* period, int32_t* buffer, int32_t* lat) {
-    *lat = 0;
+static void device_latency(ma_device* d, int capture, int32_t* period, int32_t* buffer, int32_t* lat, int32_t* lat_us) {
+    *lat = *lat_us = 0;
     *period = (int32_t)(capture ? d->capture.internalPeriodSizeInFrames : d->playback.internalPeriodSizeInFrames);
     *buffer = (int32_t)(*period * (capture ? d->capture.internalPeriods : d->playback.internalPeriods));
 #if defined(_WIN32)
@@ -636,7 +636,10 @@ static void device_latency(ma_device* d, int capture, int32_t* period, int32_t* 
         *period = (int32_t)(sm == ma_share_mode_exclusive ? actual : (per ? per : actual));
         *buffer = (int32_t)actual;
         MA_REFERENCE_TIME l = 0;
-        if (ac && SUCCEEDED(ma_IAudioClient_GetStreamLatency(ac, &l))) *lat = (int32_t)(l * rate / 1e7 + 0.5);
+        if (ac && SUCCEEDED(ma_IAudioClient_GetStreamLatency(ac, &l))) {
+            *lat = (int32_t)(l * rate / 1e7 + 0.5);
+            *lat_us = (int32_t)((l + 5) / 10);
+        }
     }
 #elif defined(__APPLE__)
     if (d->pContext->backend == ma_backend_coreaudio) {
@@ -645,6 +648,7 @@ static void device_latency(ma_device* d, int capture, int32_t* period, int32_t* 
         if (nio_p_ca_latency(obj, capture, &b, &l)) {
             if (b) *period = *buffer = b;
             *lat = l;
+            *lat_us = d->sampleRate > 0 ? (int32_t)((int64_t)l * 1000000 / d->sampleRate) : 0;
         }
     }
 #endif
@@ -830,8 +834,8 @@ static void open_device(nio_stream* s) {
     s->dev_open = 1;
     s->rate = (int)s->dev.sampleRate;
     s->channels = (int)(capture ? s->dev.capture.channels : s->dev.playback.channels);
-    int32_t buffer = 0, lat = 0, period = 0;
-    device_latency(&s->dev, capture, &period, &buffer, &lat);
+    int32_t buffer = 0, lat = 0, period = 0, lat_us = 0;
+    device_latency(&s->dev, capture, &period, &buffer, &lat, &lat_us);
     s->period = period;
     if (!fake && !null_dev) {
         const ma_device_id* did = capture ? &s->dev.capture.id : &s->dev.playback.id;
@@ -886,6 +890,7 @@ static void open_device(nio_stream* s) {
     s->st.bits = bits_of(capture ? s->dev.capture.internalFormat : s->dev.playback.internalFormat);
     s->st.buffer = buffer;
     s->st.stream_latency = lat;
+    s->st.stream_latency_us = lat_us;
     s->st.excl_result = excl_result;
     s->st.clock = s->wclock != NULL;
     s->st.note = nio_policy_note(&s->pol, s->cfg.exclusive);
@@ -1100,7 +1105,7 @@ static void service_main(void* arg) {
     }
     ma_backend nb[1] = {ma_backend_null};
     G.ctx_null_ok = ma_context_init(nb, 1, &cc, &G.ctx_null) == MA_SUCCESS;
-    if (G.backend == NIO_BACKEND_SYSTEM) G.watch = nio_p_default_watch_start(&G.default_changed);
+    if (G.backend == NIO_BACKEND_SYSTEM) G.watch = nio_p_default_watch_start(G.watch_flags);
     do_enumerate(NULL);
     nio_st(&G.ready, 1);
     while (!nio_ld(&G.quit)) {
@@ -1203,8 +1208,14 @@ NIO_API int32_t nio_device_get(int32_t capture, int32_t i, nio_device* out) {
 }
 
 NIO_API int32_t nio_default_changed(void) {
-    if (!G.inited || !nio_ld(&G.default_changed)) return 0;
-    nio_st(&G.default_changed, 0);
+    if (!G.inited || !nio_ld(&G.watch_flags[0])) return 0;
+    nio_st(&G.watch_flags[0], 0);
+    return 1;
+}
+
+NIO_API int32_t nio_devices_changed(void) {
+    if (!G.inited || !nio_ld(&G.watch_flags[1])) return 0;
+    nio_st(&G.watch_flags[1], 0);
     return 1;
 }
 

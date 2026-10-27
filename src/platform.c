@@ -515,14 +515,14 @@ static HRESULT STDMETHODCALLTYPE w_default(IMMNotificationClient* t, EDataFlow f
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE w_state(IMMNotificationClient* t, LPCWSTR id, DWORD s) {
-    (void)t;
     (void)id;
     (void)s;
+    nio_st(((nio_watch*)t)->flag + 1, 1);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE w_added(IMMNotificationClient* t, LPCWSTR id) {
-    (void)t;
     (void)id;
+    nio_st(((nio_watch*)t)->flag + 1, 1);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE w_prop(IMMNotificationClient* t, LPCWSTR id, const PROPERTYKEY k) {
@@ -829,14 +829,18 @@ static OSStatus default_changed(AudioObjectID obj, UInt32 n, const AudioObjectPr
 }
 
 static const AudioObjectPropertyAddress kDefaultOut = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, 0};
+static const AudioObjectPropertyAddress kDevices = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, 0};
 
-void* nio_p_default_watch_start(volatile uint32_t* flag) {
-    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &kDefaultOut, default_changed, (void*)flag) != noErr) return NULL;
-    return (void*)flag;
+void* nio_p_default_watch_start(volatile uint32_t* flags) {
+    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &kDefaultOut, default_changed, (void*)flags) != noErr) return NULL;
+    AudioObjectAddPropertyListener(kAudioObjectSystemObject, &kDevices, default_changed, (void*)(flags + 1));
+    return (void*)flags;
 }
 
 void nio_p_default_watch_stop(void* w) {
-    if (w) AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kDefaultOut, default_changed, w);
+    if (!w) return;
+    AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kDefaultOut, default_changed, w);
+    AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kDevices, default_changed, (void*)((volatile uint32_t*)w + 1));
 }
 
 /* AVCaptureDevice through the Objective-C runtime (this library is C). */
@@ -925,8 +929,8 @@ int nio_p_ca_latency(uint32_t device_object_id, int input, int32_t* buffer_frame
     return 0;
 }
 
-void* nio_p_default_watch_start(volatile uint32_t* flag) {
-    (void)flag;
+void* nio_p_default_watch_start(volatile uint32_t* flags) {
+    (void)flags;
     return NULL;
 }
 void nio_p_default_watch_stop(void* w) { (void)w; }

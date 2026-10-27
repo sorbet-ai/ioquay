@@ -69,9 +69,9 @@ void nio_p_endpoint_volume_close(void* h);
 /* the gain a shared stream gets from the mixer at this endpoint setting */
 float nio_p_endpoint_gain(float level_db, float scalar, int muted, int hw_volume, int hw_mute);
 
-/* The system default output's changes: a watch (Windows IMMNotificationClient, Core Audio's
- * property listener) that sets *flag to 1. */
-void* nio_p_default_watch_start(volatile uint32_t* flag);
+/* The system's outputs: a watch (Windows IMMNotificationClient, Core Audio's property listeners)
+ * that sets flags[0] to 1 when the default output changes, flags[1] when a device comes or goes. */
+void* nio_p_default_watch_start(volatile uint32_t* flags);
 void nio_p_default_watch_stop(void* w);
 
 /* macOS: AVAuthorizationStatus for audio (0..3), -1 elsewhere; the prompt */

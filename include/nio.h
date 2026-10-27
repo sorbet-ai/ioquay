@@ -93,6 +93,8 @@ NIO_API int32_t nio_device_count(int32_t capture);
 NIO_API int32_t nio_device_get(int32_t capture, int32_t i, nio_device* out); /* NIO_OK or NIO_ERR_BAD_ARG */
 /* 1: the system's default output changed since the last call (a stream on "" follows it itself) */
 NIO_API int32_t nio_default_changed(void);
+/* 1: a device came or went since the last call (Windows, macOS; enumerate again to see which) */
+NIO_API int32_t nio_devices_changed(void);
 
 /* ---------------------------------------------------------------- streams */
 
@@ -219,7 +221,8 @@ typedef struct nio_stream_status {
     uint32_t nominal_us, max_gap_us, recent_gap_us, burst, burst_max; /* burst timing (nio_timing) */
     float ahead;             /* output: frames from what plays to a callback's first frame (smoothed; 0 unknown) */
     int32_t session;
-    uint32_t reserved[4];
+    int32_t stream_latency_us; /* stream_latency as the system reports it, us (WASAPI: GetStreamLatency to 1 us) */
+    uint32_t reserved[3];
 } nio_stream_status;
 
 NIO_API int32_t nio_stream_status_get(nio_stream* s, nio_stream_status* out); /* NIO_OK or NIO_ERR_BAD_ARG */
