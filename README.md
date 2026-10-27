@@ -41,9 +41,12 @@ MIDI 2.0; its DLL and .pri (`NIO_MIDI2_FILES`) go next to the app's exe.
 
 ## Tests never open a real device
 
-The self-test runs on miniaudio's null backend (silent devices with real timing) and on the fake
-backend: the null backend as an endpoint on a chosen bus that wakes on a grid (`nio_test_endpoint`),
-so a Bluetooth radio's late wake-ups and the policy's steps are the same on any machine.
+The self-test runs on null devices (miniaudio's null backend: silent, with real timing) and on fake
+endpoints: a null device on a chosen bus that wakes on a grid (`nio_stream_config.fake`,
+`fake_bus`, `fake_wake_us`), so a Bluetooth radio's late wake-ups and the policy's steps are the
+same on any machine. Any stream can be a null device on either backend (`null_device`), and a
+stream can be opened paused and started once the app has set up what its callback needs
+(`paused`, `nio_stream_start`).
 
 ## License
 
