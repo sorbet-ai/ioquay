@@ -1,0 +1,1301 @@
+/* SPDX-FileCopyrightText: 2026 Sorbet AI
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * native-io's MIDI input to the app's sinks (see nio_midi.h).
+ *
+ * Locks (both static, so nothing needs nio_midi_init to exist):
+ *   table    the device table, the list, the system's handles; held while opening and closing
+ *            inputs (WinMM's midiInClose waits for its callbacks, which never take this lock).
+ *   deliver  everything a message touches: each device's parser, counters and live flag, the
+ *            sink, the monitor ring. The driver's callback takes only this one, for one batch.
+ * Order: table, then deliver. A system call that waits for callbacks (midiInStop/Reset/Close,
+ * MIDIPortDisconnectSource) is never made with deliver held.
+ *
+ * Each open carries a session number (in WinMM's dwInstance, CoreMIDI's connection refCon, with
+ * the slot): a late callback of an earlier connection is ignored under the deliver lock.
+ */
+#include "nio_midi.h"
+#include "midi_internal.h"
+#include "platform.h"
+#include "nio_util.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <mmsystem.h>
+typedef SRWLOCK nio_lk;
+#  define NIO_LK_INIT SRWLOCK_INIT
+static void lk(nio_lk* l) { AcquireSRWLockExclusive(l); }
+static void ulk(nio_lk* l) { ReleaseSRWLockExclusive(l); }
+#else
+#  include <pthread.h>
+typedef pthread_mutex_t nio_lk;
+#  define NIO_LK_INIT PTHREAD_MUTEX_INITIALIZER
+static void lk(nio_lk* l) { pthread_mutex_lock(l); }
+static void ulk(nio_lk* l) { pthread_mutex_unlock(l); }
+#endif
+
+#if defined(__APPLE__)
+#  include <CoreFoundation/CoreFoundation.h>
+#  include <CoreMIDI/CoreMIDI.h>
+#elif defined(NIO_ALSA_SEQ)
+#  include <alsa/asoundlib.h>
+#  include <poll.h>
+#  include <unistd.h>
+#endif
+
+/* ======================================================================== the parser */
+
+void nio_midi_parser_reset(nio_midi_parser* p) { memset(p, 0, sizeof(*p)); }
+
+int nio_midi_parse(nio_midi_parser* p, const uint8_t* in, int n, uint8_t* out, int max_packets, int* used) {
+    int k = 0, i = 0;
+    for (; i < n; i++) {
+        const uint8_t b = in[i];
+        if (b >= 0xF8) continue; /* real time (clock, start, stop, active sensing, reset): dropped, the state untouched */
+        if (b & 0x80) {
+            p->have = 0;
+            p->skip = 0;
+            p->sysex = 0;
+            if (b < 0xF0) {
+                p->status = b;
+                p->need = (b & 0xF0) == 0xC0 || (b & 0xF0) == 0xD0 ? 1 : 2;
+            } else {
+                p->status = 0; /* system common cancels running status */
+                if (b == 0xF0) p->sysex = 1;
+                else if (b == 0xF1 || b == 0xF3) p->skip = 1;
+                else if (b == 0xF2) p->skip = 2;
+            }
+            continue;
+        }
+        if (p->sysex) continue;
+        if (p->skip) {
+            p->skip--;
+            continue;
+        }
+        if (!p->status) continue; /* data without a status: dropped */
+        p->data[p->have++] = b;
+        if (p->have < p->need) continue;
+        if (k >= max_packets) {
+            p->have--; /* keep this byte for the next call */
+            break;
+        }
+        uint8_t* o = out + 4 * k++;
+        o[0] = (uint8_t)(p->status >> 4); /* cable 0, CIN = the status nibble */
+        o[1] = p->status;
+        o[2] = p->data[0];
+        o[3] = p->need == 2 ? p->data[1] : 0;
+        p->have = 0;
+    }
+    if (used) *used = i;
+    return k;
+}
+
+/* ======================================================================== state */
+
+typedef struct {
+    int used;
+    char id[256], name[256];
+    int present, listed, gone, open, is_virtual;
+    int32_t error, os_error;
+    uint64_t seen; /* the refresh that saw it last (slot reuse: the oldest goes first) */
+    /* under the deliver lock */
+    int live;
+    uint32_t session;
+    uint32_t messages;
+    int64_t last_us;
+    nio_midi_parser parser;
+    int protocol; /* 1 bytes, 2 UMP */
+    char link[256]; /* nio_midi_device.link */
+#if defined(_WIN32)
+    UINT index;
+    HMIDIIN h;
+    int wms; /* a Windows MIDI Services endpoint (protocol 2) */
+#elif defined(__APPLE__)
+    MIDIEndpointRef src;
+#elif defined(NIO_ALSA_SEQ)
+    int client, port; /* the sequencer port */
+#endif
+} mdev;
+
+typedef struct {
+    char id[256], name[256];
+    int protocol;
+    char link[256];
+#if defined(_WIN32)
+    UINT index;
+    int wms;
+#elif defined(__APPLE__)
+    MIDIEndpointRef src;
+#elif defined(NIO_ALSA_SEQ)
+    int client, port;
+#endif
+} osdev;
+
+static nio_lk g_table = NIO_LK_INIT, g_deliver = NIO_LK_INIT, g_test = NIO_LK_INIT;
+
+static struct {
+    int inited;
+    mdev dev[NIO_MIDI_MAX];
+    int order[NIO_MIDI_MAX], norder;
+    uint32_t gen;
+    uint64_t refreshes;
+    osdev os[NIO_MIDI_MAX]; /* scratch of one enumeration */
+    /* deliver lock */
+    nio_midi1_fn midi1;
+    nio_ump_fn ump;
+    void* user;
+    nio_midi_event ring[NIO_MIDI_RING];
+    uint32_t rw, rr, lost;
+#if defined(__APPLE__)
+    MIDIClientRef client;
+    MIDIPortRef port, port2; /* MIDI 1.0 bytes; MIDI 2.0 UMP */
+    MIDIEndpointRef test_src; /* tests: a virtual MIDI 2.0 source */
+    CFStringRef cf_name, cf_in, cf_in2, cf_test; /* the app's name, and its ports' */
+    nio_thread thread;
+    CFRunLoopRef rl;
+    volatile uint32_t ready, quit, changes;
+    OSStatus status;
+#endif
+} M;
+
+static int64_t now_us(void) { return (int64_t)nio_clock_us(); }
+
+static void copy_str(char* dst, const char* src, size_t size) {
+    size_t n = strlen(src);
+    if (n >= size) n = size - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+/* the delivery in progress on this thread (nio_midi_current) */
+#if defined(_MSC_VER)
+#  define NIO_TLS __declspec(thread)
+#else
+#  define NIO_TLS _Thread_local
+#endif
+static NIO_TLS int t_slot, t_delivering;
+static NIO_TLS int64_t t_time;
+
+static void* refcon(int slot, uint32_t session) { return (void*)(uintptr_t)(((uintptr_t)session << 8) | (uintptr_t)slot); }
+
+/* ======================================================================== delivery */
+
+static void ring_push(int slot, const uint8_t* pk, int64_t t) {
+    if (M.rw - M.rr >= NIO_MIDI_RING) {
+        M.lost++;
+        return;
+    }
+    nio_midi_event* e = &M.ring[M.rw % NIO_MIDI_RING];
+    e->t_us = t;
+    e->device = slot;
+    e->len = (uint8_t)(pk[0] == 0xC || pk[0] == 0xD ? 2 : 3);
+    e->bytes[0] = pk[1];
+    e->bytes[1] = pk[2];
+    e->bytes[2] = pk[3];
+    M.rw++;
+}
+
+/* bytes of one input (slot, session) through its parser to the sink and the monitor */
+static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int64_t t) {
+    if (slot < 0 || slot >= NIO_MIDI_MAX) return 0;
+    uint8_t pk[64 * 4];
+    int total = 0;
+    lk(&g_deliver);
+    mdev* d = &M.dev[slot];
+    if (d->live && d->session == session) {
+        while (n > 0) {
+            int used = 0;
+            const int k = nio_midi_parse(&d->parser, bytes, n, pk, 64, &used);
+            bytes += used;
+            n -= used;
+            if (k == 0) break;
+            for (int j = 0; j < k; j++) ring_push(slot, pk + 4 * j, t);
+            d->messages += (uint32_t)k;
+            d->last_us = t;
+            total += k;
+            t_slot = slot;
+            t_time = t;
+            t_delivering = 1;
+            if (M.midi1) {
+                M.midi1(M.user, pk, 4 * k);
+            } else if (M.ump) {
+                /* MIDI 1.0 in UMP: type 2, group 0, the status and data bytes */
+                uint32_t w[64];
+                for (int j = 0; j < k; j++) w[j] = 0x20000000u | (uint32_t)pk[4 * j + 1] << 16 | (uint32_t)pk[4 * j + 2] << 8 | pk[4 * j + 3];
+                M.ump(M.user, w, k);
+            }
+            t_delivering = 0;
+        }
+    }
+    ulk(&g_deliver);
+    return total;
+}
+
+/* ---- UMP */
+
+int nio_ump_words(uint32_t w) {
+    static const int8_t size[16] = {1, 1, 1, 2, 2, 4, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4};
+    return size[(w >> 28) & 0xF];
+}
+
+static void ring_push_ump(int slot, uint32_t w, int64_t t) {
+    if (M.rw - M.rr >= NIO_MIDI_RING) {
+        M.lost++;
+        return;
+    }
+    nio_midi_event* e = &M.ring[M.rw % NIO_MIDI_RING];
+    e->t_us = t;
+    e->device = slot;
+    e->len = 4;
+    e->bytes[0] = (uint8_t)(w >> 16);
+    e->bytes[1] = (uint8_t)(w >> 8);
+    e->bytes[2] = (uint8_t)w;
+    M.rw++;
+}
+
+int nio_midi_deliver_ump(int slot, uint32_t session, const uint32_t* words, int n, int64_t t) {
+    if (slot < 0 || slot >= NIO_MIDI_MAX || n <= 0) return 0;
+    int packets = 0;
+    lk(&g_deliver);
+    mdev* d = &M.dev[slot];
+    if (d->live && d->session == session) {
+        for (int i = 0; i < n; i += nio_ump_words(words[i])) {
+            ring_push_ump(slot, words[i], t);
+            packets++;
+        }
+        d->messages += (uint32_t)packets;
+        d->last_us = t;
+        t_slot = slot;
+        t_time = t;
+        t_delivering = 1;
+        if (M.ump) M.ump(M.user, words, n);
+        t_delivering = 0;
+    }
+    ulk(&g_deliver);
+    return packets;
+}
+
+static void set_live(mdev* d, int live) {
+    lk(&g_deliver);
+    if (live) {
+        d->session++;
+        nio_midi_parser_reset(&d->parser);
+    }
+    d->live = live;
+    ulk(&g_deliver);
+}
+
+/* ======================================================================== the system: WinMM */
+#if defined(_WIN32)
+
+#if defined(NIO_NO_WMS)
+/* built without the Windows MIDI Services SDK: no MIDI 2.0 */
+int nio_wms_init(void) { return 0; }
+void nio_wms_shutdown(void) {}
+const char* nio_wms_status(void) { return "this build has no Windows MIDI Services support"; }
+void nio_wms_diagnostic(int on) { (void)on; }
+int nio_wms_enumerate(nio_wms_endpoint* out, int max) {
+    (void)out;
+    (void)max;
+    return 0;
+}
+int nio_wms_open(const char* id, int slot, uint32_t session) {
+    (void)id;
+    (void)slot;
+    (void)session;
+    return NIO_ERR_NOT_FOUND;
+}
+void nio_wms_close(int slot) { (void)slot; }
+int nio_wms_test_source(char* id_out, int max) {
+    (void)id_out;
+    (void)max;
+    return NIO_ERR_NOT_FOUND;
+}
+int nio_wms_test_send(const uint32_t* words, int n) {
+    (void)words;
+    (void)n;
+    return NIO_ERR_NOT_FOUND;
+}
+#endif
+
+static void CALLBACK winmm_cb(HMIDIIN h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2) {
+    (void)h;
+    (void)p2;
+    if (msg != MIM_DATA && msg != MIM_MOREDATA) return; /* MIM_LONGDATA never comes: no SysEx buffers are given */
+    const int64_t t = now_us();
+    const uint8_t st = (uint8_t)(p1 & 0xFF);
+    uint8_t b[3] = {st, (uint8_t)((p1 >> 8) & 0x7F), (uint8_t)((p1 >> 16) & 0x7F)};
+    /* WinMM expands running status: every short message carries its status */
+    int len = 1;
+    if (st >= 0x80 && st < 0xF0) len = (st & 0xF0) == 0xC0 || (st & 0xF0) == 0xD0 ? 2 : 3;
+    else if (st == 0xF1 || st == 0xF3) len = 2;
+    else if (st == 0xF2) len = 3;
+    deliver((int)(inst & 0xFF), (uint32_t)(inst >> 8), b, len, t);
+}
+
+static int os_enumerate(osdev* out, int max) {
+    UINT n = midiInGetNumDevs();
+    int k = 0;
+    for (UINT i = 0; i < n && k < max; i++) {
+        MIDIINCAPSW caps;
+        memset(&caps, 0, sizeof(caps));
+        if (midiInGetDevCapsW(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR) continue;
+        char name[256];
+        int w = WideCharToMultiByte(CP_UTF8, 0, caps.szPname, -1, name, (int)sizeof(name), NULL, NULL);
+        if (w <= 0) copy_str(name, "MIDI input", sizeof(name));
+        /* the name, then "#2", "#3" for the same name again, in enumeration order */
+        int dup = 1;
+        for (int j = 0; j < k; j++)
+            if (strcmp(out[j].name, name) == 0) dup++;
+        copy_str(out[k].name, name, sizeof(out[k].name));
+        if (dup == 1) copy_str(out[k].id, name, sizeof(out[k].id));
+        else snprintf(out[k].id, sizeof(out[k].id), "%s#%d", name, dup);
+        out[k].index = i;
+        out[k].protocol = 1;
+        out[k].wms = 0;
+        out[k].link[0] = 0;
+        k++;
+    }
+    const int nwinmm = k;
+    /* MIDI 2.0: Windows MIDI Services' UMP-native endpoints. The WinMM ports the service makes
+     * for an endpoint carry the same notes: they get the endpoint's id as their link, so the app
+     * opens one of the two (the service's own association, by port number and name; never a
+     * guess from the names alone). */
+    static nio_wms_endpoint e[NIO_MIDI_MAX];
+    const int n2 = nio_wms_enumerate(e, max - k);
+    for (int i = 0; i < n2 && k < max; i++) {
+        copy_str(out[k].id, e[i].id, sizeof(out[k].id));
+        copy_str(out[k].name, e[i].name, sizeof(out[k].name));
+        out[k].protocol = 2;
+        out[k].wms = 1;
+        out[k].index = 0;
+        out[k].link[0] = 0;
+        for (int j = 0; j < e[i].midi1_count; j++) {
+            for (int w = 0; w < nwinmm; w++) {
+                if ((int)out[w].index == e[i].midi1_number[j] || (e[i].midi1_name[j][0] && strcmp(out[w].name, e[i].midi1_name[j]) == 0)) {
+                    copy_str(out[w].link, e[i].id, sizeof(out[w].link));
+                    copy_str(out[k].link, e[i].id, sizeof(out[k].link));
+                }
+            }
+        }
+        k++;
+    }
+    return k;
+}
+
+static void os_take(mdev* d, const osdev* o) {
+    d->index = o->index;
+    d->wms = o->wms;
+    d->protocol = o->protocol;
+    copy_str(d->link, o->link, sizeof(d->link));
+}
+
+static int32_t os_open(mdev* d, int slot) {
+    if (d->wms) {
+        const int32_t r = nio_wms_open(d->id, slot, d->session);
+        d->os_error = r == NIO_OK ? 0 : r;
+        return r;
+    }
+    HMIDIIN h = NULL;
+    MMRESULT r = midiInOpen(&h, d->index, (DWORD_PTR)winmm_cb, (DWORD_PTR)refcon(slot, d->session), CALLBACK_FUNCTION);
+    d->os_error = (int32_t)r;
+    if (r == MMSYSERR_ALLOCATED) return NIO_ERR_MIDI_IN_USE;
+    if (r != MMSYSERR_NOERROR) return r == MMSYSERR_BADDEVICEID || r == MMSYSERR_NODRIVER ? NIO_ERR_NOT_FOUND : NIO_ERR_MIDI_OPEN;
+    r = midiInStart(h);
+    if (r != MMSYSERR_NOERROR) {
+        d->os_error = (int32_t)r;
+        midiInClose(h);
+        return NIO_ERR_MIDI_OPEN;
+    }
+    d->h = h;
+    d->os_error = 0;
+    return NIO_OK;
+}
+
+static void os_close(mdev* d) {
+    if (d->wms) {
+        nio_wms_close((int)(d - M.dev)); /* returns once the connection is gone */
+        return;
+    }
+    if (!d->h) return;
+    midiInStop(d->h);
+    midiInReset(d->h);
+    midiInClose(d->h); /* returns once no callback of it runs */
+    d->h = NULL;
+}
+
+static int32_t os_init(void) {
+    nio_wms_init(); /* MIDI 2.0 when Windows MIDI Services is there; WinMM either way */
+    return NIO_OK;
+}
+static void os_shutdown(void) { nio_wms_shutdown(); }
+
+/* ======================================================================== the system: CoreMIDI */
+#elif defined(__APPLE__)
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+static void mac_read(const MIDIPacketList* pl, void* port_ref, void* conn_ref) {
+    (void)port_ref;
+    const uintptr_t rc = (uintptr_t)conn_ref;
+    const int slot = (int)(rc & 0xFF);
+    const uint32_t session = (uint32_t)(rc >> 8);
+    /* the packet list in one pass (one sink call), batched up to 1 KB; a message may span packets */
+    uint8_t buf[1024];
+    int n = 0;
+    int64_t t = 0;
+    const MIDIPacket* p = &pl->packet[0];
+    for (UInt32 i = 0; i < pl->numPackets; i++) {
+        if (!t) t = p->timeStamp ? (int64_t)nio_p_device_time_us((uint64_t)p->timeStamp) : now_us();
+        const int len = (int)p->length;
+        for (int j = 0; j < len;) {
+            int c = len - j;
+            if (c > (int)sizeof(buf) - n) c = (int)sizeof(buf) - n;
+            memcpy(buf + n, p->data + j, (size_t)c);
+            n += c;
+            j += c;
+            if (n == (int)sizeof(buf)) {
+                deliver(slot, session, buf, n, t);
+                n = 0;
+            }
+        }
+        p = MIDIPacketNext(p);
+    }
+    if (n) deliver(slot, session, buf, n, t ? t : now_us());
+}
+
+#pragma clang diagnostic pop
+
+/* a MIDI 2.0 source's event list: its packets' words, untouched, in one delivery (up to 256
+ * words at a time) */
+static void mac_read_ump(const MIDIEventList* el, void* conn_ref) {
+    const uintptr_t rc = (uintptr_t)conn_ref;
+    const int slot = (int)(rc & 0xFF);
+    const uint32_t session = (uint32_t)(rc >> 8);
+    uint32_t buf[256];
+    int n = 0;
+    int64_t t = 0;
+    const MIDIEventPacket* p = &el->packet[0];
+    for (UInt32 i = 0; i < el->numPackets; i++) {
+        if (!t) t = p->timeStamp ? (int64_t)nio_p_device_time_us((uint64_t)p->timeStamp) : now_us();
+        const int wc = (int)p->wordCount;
+        if (n + wc > (int)(sizeof(buf) / sizeof(buf[0]))) {
+            nio_midi_deliver_ump(slot, session, buf, n, t);
+            n = 0;
+        }
+        for (int j = 0; j < wc && n < (int)(sizeof(buf) / sizeof(buf[0])); j++) buf[n++] = p->words[j];
+        p = MIDIEventPacketNext(p);
+    }
+    if (n) nio_midi_deliver_ump(slot, session, buf, n, t ? t : now_us());
+}
+
+static void mac_notify(const MIDINotification* m, void* ref) {
+    (void)m;
+    (void)ref;
+    __atomic_add_fetch(&M.changes, 1u, __ATOMIC_ACQ_REL);
+}
+
+static void mac_timer(CFRunLoopTimerRef t, void* info) {
+    (void)t;
+    (void)info;
+}
+
+/* the client lives on this thread's run loop: CoreMIDI keeps the client's view of the system
+ * (the source list) current through it, whatever thread the caller is on */
+static CFStringRef cf_named(const char* suffix) {
+    char b[160];
+    snprintf(b, sizeof(b), "%s%s", nio_midi_internal_client(), suffix);
+    return CFStringCreateWithCString(NULL, b, kCFStringEncodingUTF8);
+}
+
+static void mac_thread(void* arg) {
+    (void)arg;
+    if (!M.cf_name) {
+        M.cf_name = cf_named("");
+        M.cf_in = cf_named(" input");
+        M.cf_in2 = cf_named(" MIDI 2.0 input");
+        M.cf_test = cf_named(" test MIDI 2.0 source");
+    }
+    CFRunLoopRef rl = CFRunLoopGetCurrent();
+    CFRetain(rl);
+    M.rl = rl;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    OSStatus s = MIDIClientCreate(M.cf_name, mac_notify, NULL, &M.client);
+    if (s == noErr) s = MIDIInputPortCreate(M.client, M.cf_in, mac_read, NULL, &M.port);
+#pragma clang diagnostic pop
+    if (s == noErr) {
+        s = MIDIInputPortCreateWithProtocol(M.client, M.cf_in2, kMIDIProtocol_2_0, &M.port2,
+                                            ^(const MIDIEventList* el, void* conn) { mac_read_ump(el, conn); });
+    }
+    M.status = s;
+    CFRunLoopTimerRef keep = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1e7, 1e7, 0, 0, mac_timer, NULL);
+    CFRunLoopAddTimer(rl, keep, kCFRunLoopDefaultMode);
+    __atomic_store_n(&M.ready, s == noErr ? 1u : 2u, __ATOMIC_RELEASE);
+    while (s == noErr && !__atomic_load_n(&M.quit, __ATOMIC_ACQUIRE)) {
+        if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false) == kCFRunLoopRunFinished) nio_sleep_ms(50);
+    }
+    if (M.test_src) MIDIEndpointDispose(M.test_src);
+    M.test_src = 0;
+    if (M.port2) MIDIPortDispose(M.port2);
+    M.port2 = 0;
+    if (M.port) MIDIPortDispose(M.port);
+    if (M.client) MIDIClientDispose(M.client);
+    M.port = 0;
+    M.client = 0;
+    CFRunLoopRemoveTimer(rl, keep, kCFRunLoopDefaultMode);
+    CFRelease(keep);
+    M.rl = NULL;
+    CFRelease(rl);
+}
+
+/* The client lives as long as the process (as Windows MIDI Services' worker does): a CoreMIDI
+ * client created again in a process that disposed one can fail (a CI runner's headless CoreMIDI
+ * refused it: "the system's MIDI set up" after an earlier init and shutdown in the same process).
+ * A shutdown closes every input (nio_midi_shutdown forgets them all) and keeps the client and its
+ * thread; the next init takes them up again. */
+static int32_t os_init(void) {
+    if (M.thread && __atomic_load_n(&M.ready, __ATOMIC_ACQUIRE) == 1) return NIO_OK;
+    M.ready = 0;
+    M.quit = 0;
+    M.thread = nio_p_thread_start(mac_thread, NULL);
+    if (!M.thread) return NIO_ERR_MIDI_SYSTEM;
+    for (int i = 0; i < 5000 && !__atomic_load_n(&M.ready, __ATOMIC_ACQUIRE); i++) nio_sleep_ms(1);
+    if (__atomic_load_n(&M.ready, __ATOMIC_ACQUIRE) != 1) {
+        __atomic_store_n(&M.quit, 1u, __ATOMIC_RELEASE);
+        nio_p_thread_join(M.thread);
+        M.thread = NULL;
+        return NIO_ERR_MIDI_SYSTEM;
+    }
+    return NIO_OK;
+}
+
+static void os_shutdown(void) {
+    /* the client and its thread stay (os_init above); the inputs are closed by the caller */
+}
+
+static void cfstr_utf8(CFStringRef s, char* out, int size) {
+    out[0] = 0;
+    if (s && !CFStringGetCString(s, out, size, kCFStringEncodingUTF8)) out[0] = 0;
+}
+
+static int os_enumerate(osdev* out, int max) {
+    if (!M.client) return 0;
+    const ItemCount n = MIDIGetNumberOfSources();
+    int k = 0;
+    for (ItemCount i = 0; i < n && k < max; i++) {
+        MIDIEndpointRef e = MIDIGetSource(i);
+        if (!e) continue;
+        SInt32 offline = 0, uid = 0;
+        if (MIDIObjectGetIntegerProperty(e, kMIDIPropertyOffline, &offline) == noErr && offline) continue;
+        if (MIDIObjectGetIntegerProperty(e, kMIDIPropertyUniqueID, &uid) != noErr) continue;
+        CFStringRef nm = NULL;
+        out[k].name[0] = 0;
+        if (MIDIObjectGetStringProperty(e, kMIDIPropertyDisplayName, &nm) == noErr && nm) {
+            cfstr_utf8(nm, out[k].name, (int)sizeof(out[k].name));
+            CFRelease(nm);
+        }
+        if (!out[k].name[0] && MIDIObjectGetStringProperty(e, kMIDIPropertyName, &nm) == noErr && nm) {
+            cfstr_utf8(nm, out[k].name, (int)sizeof(out[k].name));
+            CFRelease(nm);
+        }
+        if (!out[k].name[0]) copy_str(out[k].name, "MIDI source", sizeof(out[k].name));
+        snprintf(out[k].id, sizeof(out[k].id), "%d", (int)uid);
+        out[k].src = e;
+        SInt32 proto = 0;
+        out[k].protocol = MIDIObjectGetIntegerProperty(e, kMIDIPropertyProtocolID, &proto) == noErr && proto == kMIDIProtocol_2_0 ? 2 : 1;
+        /* the entity (one port of one device): two sources of one entity are two views of it */
+        out[k].link[0] = 0;
+        MIDIEntityRef ent = 0;
+        SInt32 euid = 0;
+        if (MIDIEndpointGetEntity(e, &ent) == noErr && ent && MIDIObjectGetIntegerProperty(ent, kMIDIPropertyUniqueID, &euid) == noErr) {
+            snprintf(out[k].link, sizeof(out[k].link), "entity:%d", (int)euid);
+        }
+        k++;
+    }
+    return k;
+}
+
+static void os_take(mdev* d, const osdev* o) {
+    d->src = o->src;
+    d->protocol = o->protocol;
+    copy_str(d->link, o->link, sizeof(d->link));
+}
+
+static int32_t os_open(mdev* d, int slot) {
+    OSStatus s = MIDIPortConnectSource(d->protocol == 2 ? M.port2 : M.port, d->src, refcon(slot, d->session));
+    d->os_error = (int32_t)s;
+    if (s == kMIDIObjectNotFound) return NIO_ERR_NOT_FOUND;
+    return s == noErr ? NIO_OK : NIO_ERR_MIDI_OPEN;
+}
+
+static void os_close(mdev* d) {
+    const MIDIPortRef p = d->protocol == 2 ? M.port2 : M.port;
+    if (p && d->src) MIDIPortDisconnectSource(p, d->src); /* a stale ref (unplugged) just fails */
+}
+
+/* ======================================================================== the system: the ALSA sequencer */
+#elif defined(NIO_ALSA_SEQ)
+
+/* The library is a sequencer client with one input port; an open input is a subscription from its
+ * port to ours. The events come on a thread of this library, as MIDI bytes to the parser. */
+static struct {
+    snd_seq_t* seq;
+    int me, port;
+    int wake[2];
+    nio_thread thread;
+    volatile uint32_t quit;
+} A = {NULL, -1, -1, {-1, -1}, NULL, 0};
+
+static int alsa_bytes(const snd_seq_event_t* ev, uint8_t* b) {
+    const snd_seq_ev_note_t* nt = &ev->data.note;
+    const snd_seq_ev_ctrl_t* c = &ev->data.control;
+    switch (ev->type) {
+        case SND_SEQ_EVENT_NOTEON: b[0] = 0x90 | (nt->channel & 15); b[1] = nt->note & 127; b[2] = nt->velocity & 127; return 3;
+        case SND_SEQ_EVENT_NOTEOFF: b[0] = 0x80 | (nt->channel & 15); b[1] = nt->note & 127; b[2] = nt->off_velocity & 127; return 3;
+        case SND_SEQ_EVENT_KEYPRESS: b[0] = 0xA0 | (nt->channel & 15); b[1] = nt->note & 127; b[2] = nt->velocity & 127; return 3;
+        case SND_SEQ_EVENT_CONTROLLER: b[0] = 0xB0 | (c->channel & 15); b[1] = c->param & 127; b[2] = c->value & 127; return 3;
+        case SND_SEQ_EVENT_PGMCHANGE: b[0] = 0xC0 | (c->channel & 15); b[1] = c->value & 127; return 2;
+        case SND_SEQ_EVENT_CHANPRESS: b[0] = 0xD0 | (c->channel & 15); b[1] = c->value & 127; return 2;
+        case SND_SEQ_EVENT_PITCHBEND: {
+            const int v = c->value + 8192; /* (-8192 .. 8191 -> 14 bits) */
+            b[0] = 0xE0 | (c->channel & 15);
+            b[1] = v & 127;
+            b[2] = (v >> 7) & 127;
+            return 3;
+        }
+        default: return 0;
+    }
+}
+
+static void alsa_thread(void* arg) {
+    (void)arg;
+    const int n = snd_seq_poll_descriptors_count(A.seq, POLLIN);
+    struct pollfd fds[17];
+    const int nf = n > 16 ? 16 : n;
+    snd_seq_poll_descriptors(A.seq, fds, (unsigned)nf, POLLIN);
+    fds[nf].fd = A.wake[0];
+    fds[nf].events = POLLIN;
+    fds[nf].revents = 0;
+    while (!nio_ld(&A.quit)) {
+        if (poll(fds, (nfds_t)(nf + 1), 500) <= 0) continue;
+        snd_seq_event_t* ev = NULL;
+        while (!nio_ld(&A.quit) && snd_seq_event_input_pending(A.seq, 1) > 0 && snd_seq_event_input(A.seq, &ev) >= 0 && ev) {
+            const int64_t t = now_us();
+            uint8_t b[3];
+            const int len = alsa_bytes(ev, b);
+            if (!len) continue;
+            int slot = -1;
+            uint32_t session = 0;
+            lk(&g_deliver);
+            for (int i = 0; i < NIO_MIDI_MAX && slot < 0; i++)
+                if (M.dev[i].live && !M.dev[i].is_virtual && M.dev[i].client == ev->source.client && M.dev[i].port == ev->source.port) {
+                    slot = i;
+                    session = M.dev[i].session;
+                }
+            ulk(&g_deliver);
+            if (slot >= 0) deliver(slot, session, b, len, t);
+        }
+    }
+}
+
+static int32_t os_init(void) {
+    if (snd_seq_open(&A.seq, "default", SND_SEQ_OPEN_INPUT, 0) < 0) {
+        A.seq = NULL;
+        return NIO_ERR_MIDI_SYSTEM;
+    }
+    snd_seq_set_client_name(A.seq, nio_midi_internal_client());
+    A.me = snd_seq_client_id(A.seq);
+    char pn[96];
+    snprintf(pn, sizeof(pn), "%s in", nio_midi_internal_client());
+    A.port = snd_seq_create_simple_port(A.seq, pn, SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE,
+                                        SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION);
+    if (A.port < 0 || pipe(A.wake) != 0) {
+        snd_seq_close(A.seq);
+        A.seq = NULL;
+        return NIO_ERR_MIDI_SYSTEM;
+    }
+    nio_st(&A.quit, 0);
+    A.thread = nio_p_thread_start(alsa_thread, NULL);
+    return NIO_OK;
+}
+
+static void os_shutdown(void) {
+    if (!A.seq) return;
+    nio_st(&A.quit, 1);
+    if (A.wake[1] >= 0) (void)!write(A.wake[1], "x", 1);
+    nio_p_thread_join(A.thread);
+    A.thread = NULL;
+    snd_seq_close(A.seq);
+    A.seq = NULL;
+    for (int k = 0; k < 2; k++)
+        if (A.wake[k] >= 0) close(A.wake[k]);
+    A.wake[0] = A.wake[1] = -1;
+}
+
+/* the readable ports of the other clients (the system's announce and timer ports aside), "client:
+ * port" by name, "client: port 2" for the same name again */
+static int os_enumerate(osdev* out, int max) {
+    if (!A.seq) return 0;
+    snd_seq_client_info_t* ci;
+    snd_seq_port_info_t* pi;
+    snd_seq_client_info_alloca(&ci);
+    snd_seq_port_info_alloca(&pi);
+    snd_seq_client_info_set_client(ci, -1);
+    int k = 0;
+    while (k < max && snd_seq_query_next_client(A.seq, ci) >= 0) {
+        const int c = snd_seq_client_info_get_client(ci);
+        if (c == SND_SEQ_CLIENT_SYSTEM || c == A.me) continue;
+        snd_seq_port_info_set_client(pi, c);
+        snd_seq_port_info_set_port(pi, -1);
+        while (k < max && snd_seq_query_next_port(A.seq, pi) >= 0) {
+            const unsigned caps = snd_seq_port_info_get_capability(pi);
+            if ((caps & (SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ)) != (SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ)) continue;
+            if (caps & SND_SEQ_PORT_CAP_NO_EXPORT) continue;
+            char name[256];
+            snprintf(name, sizeof(name), "%s: %s", snd_seq_client_info_get_name(ci), snd_seq_port_info_get_name(pi));
+            int dup = 1;
+            for (int j = 0; j < k; j++)
+                if (strcmp(out[j].name, name) == 0) dup++;
+            copy_str(out[k].name, name, sizeof(out[k].name));
+            if (dup == 1) copy_str(out[k].id, name, sizeof(out[k].id));
+            else snprintf(out[k].id, sizeof(out[k].id), "%s %d", name, dup);
+            out[k].protocol = 1;
+            out[k].link[0] = 0;
+            out[k].client = c;
+            out[k].port = snd_seq_port_info_get_port(pi);
+            k++;
+        }
+    }
+    return k;
+}
+
+static void os_take(mdev* d, const osdev* o) {
+    d->protocol = o->protocol;
+    d->client = o->client;
+    d->port = o->port;
+    copy_str(d->link, o->link, sizeof(d->link));
+}
+
+static int32_t os_open(mdev* d, int slot) {
+    (void)slot;
+    if (!A.seq) return NIO_ERR_NOT_FOUND;
+    const int r = snd_seq_connect_from(A.seq, A.port, d->client, d->port);
+    d->os_error = r < 0 ? r : 0;
+    return r < 0 ? NIO_ERR_MIDI_OPEN : NIO_OK;
+}
+
+static void os_close(mdev* d) {
+    if (A.seq) snd_seq_disconnect_from(A.seq, A.port, d->client, d->port);
+}
+
+/* ======================================================================== no system MIDI */
+#else
+
+static int os_enumerate(osdev* out, int max) {
+    (void)out;
+    (void)max;
+    return 0;
+}
+static void os_take(mdev* d, const osdev* o) {
+    d->protocol = o->protocol;
+    copy_str(d->link, o->link, sizeof(d->link));
+}
+static int32_t os_open(mdev* d, int slot) {
+    (void)d;
+    (void)slot;
+    return NIO_ERR_NOT_FOUND;
+}
+static void os_close(mdev* d) { (void)d; }
+static int32_t os_init(void) { return NIO_OK; }
+static void os_shutdown(void) {}
+
+#endif
+
+/* ======================================================================== the table (table lock) */
+
+static int find(const char* id) {
+    for (int i = 0; i < NIO_MIDI_MAX; i++)
+        if (M.dev[i].used && strcmp(M.dev[i].id, id) == 0) return i;
+    return -1;
+}
+
+/* a slot for a new id: a free one, else the one longest unseen that is not listed nor open */
+static int alloc_slot(const char* id) {
+    int best = -1;
+    for (int i = 0; i < NIO_MIDI_MAX; i++) {
+        mdev* d = &M.dev[i];
+        if (!d->used) {
+            best = i;
+            break;
+        }
+        if (!d->listed && !d->open && !d->is_virtual && (best < 0 || d->seen < M.dev[best].seen)) best = i;
+    }
+    if (best < 0) return -1;
+    mdev* d = &M.dev[best];
+    lk(&g_deliver);
+    const uint32_t session = d->session; /* sessions keep counting: a late callback never matches */
+    memset(d, 0, sizeof(*d));
+    d->session = session;
+    ulk(&g_deliver);
+    d->used = 1;
+    copy_str(d->id, id, sizeof(d->id));
+    return best;
+}
+
+static void close_dev(mdev* d) {
+    if (!d->open) return;
+    set_live(d, 0); /* nothing reaches the sink from here on */
+    if (!d->is_virtual) os_close(d);
+    d->open = 0;
+}
+
+static void forget(int slot) {
+    mdev* d = &M.dev[slot];
+    close_dev(d);
+    set_live(d, 0);
+    d->used = 0;
+    d->listed = 0;
+    d->present = 0;
+    d->gone = 0;
+}
+
+/* the system's inputs now; returns 1 when the list changed */
+static int refresh_locked(void) {
+    int old[NIO_MIDI_MAX], nold = M.norder;
+    memcpy(old, M.order, sizeof(old));
+    int changed = 0;
+    const int n = M.inited ? os_enumerate(M.os, NIO_MIDI_MAX) : 0;
+    M.refreshes++;
+    int was[NIO_MIDI_MAX];
+    for (int i = 0; i < NIO_MIDI_MAX; i++) {
+        was[i] = M.dev[i].present;
+        if (M.dev[i].used && !M.dev[i].is_virtual) M.dev[i].present = 0;
+    }
+    int order[NIO_MIDI_MAX], k = 0;
+    for (int j = 0; j < n; j++) {
+        int s = find(M.os[j].id);
+        if (s >= 0 && M.dev[s].is_virtual) continue; /* the system's id wins only when no virtual one has it */
+        if (s < 0) s = alloc_slot(M.os[j].id);
+        if (s < 0) continue;
+        mdev* d = &M.dev[s];
+        if (strcmp(d->name, M.os[j].name) != 0) {
+            copy_str(d->name, M.os[j].name, sizeof(d->name));
+            changed = 1;
+        }
+        d->present = 1;
+        d->seen = M.refreshes;
+        if (!d->open) os_take(d, &M.os[j]);
+        if (strcmp(d->link, M.os[j].link) != 0) {
+            copy_str(d->link, M.os[j].link, sizeof(d->link));
+            changed = 1;
+        }
+        order[k++] = s;
+    }
+    for (int i = 0; i < NIO_MIDI_MAX; i++) {
+        mdev* d = &M.dev[i];
+        if (!d->used || d->is_virtual) continue;
+        if (!d->present && d->open) {
+            close_dev(d); /* unplugged while open */
+            d->error = NIO_ERR_MIDI_GONE;
+            d->gone = 1;
+        }
+        if (d->present != was[i]) changed = 1;
+    }
+    for (int i = 0; i < NIO_MIDI_MAX; i++)
+        if (M.dev[i].used && !M.dev[i].is_virtual && !M.dev[i].present && M.dev[i].gone) order[k++] = i;
+    for (int i = 0; i < NIO_MIDI_MAX; i++)
+        if (M.dev[i].used && M.dev[i].is_virtual) order[k++] = i;
+    for (int i = 0; i < NIO_MIDI_MAX; i++) M.dev[i].listed = 0;
+    for (int i = 0; i < k; i++) M.dev[order[i]].listed = 1;
+    if (k != nold || memcmp(order, old, sizeof(int) * (size_t)k) != 0) changed = 1;
+    memcpy(M.order, order, sizeof(order));
+    M.norder = k;
+    if (changed) M.gen++;
+    return changed;
+}
+
+/* ======================================================================== API */
+
+NIO_API int32_t nio_midi_api_version(void) { return NIO_MIDI_API_VERSION; }
+NIO_API int32_t nio_midi_sizeof_device(void) { return (int32_t)sizeof(nio_midi_device); }
+NIO_API int32_t nio_midi_sizeof_event(void) { return (int32_t)sizeof(nio_midi_event); }
+
+/* the app's name, for the system's MIDI client and ports */
+static char g_client[64] = "native-io";
+
+const char* nio_midi_internal_client(void) { return g_client; }
+
+NIO_API int32_t nio_midi_init(const char* client_name) {
+    lk(&g_table);
+    int32_t r = NIO_OK;
+    if (!M.inited) {
+        if (client_name && client_name[0]) copy_str(g_client, client_name, sizeof(g_client));
+        r = os_init();
+        if (r == NIO_OK) {
+            M.inited = 1;
+            refresh_locked();
+        }
+    }
+    ulk(&g_table);
+    return r;
+}
+
+NIO_API void nio_midi_shutdown(void) {
+    lk(&g_table);
+    for (int i = 0; i < NIO_MIDI_MAX; i++)
+        if (M.dev[i].used) forget(i);
+    M.norder = 0;
+    M.gen++;
+    lk(&g_deliver);
+    M.midi1 = NULL;
+    M.ump = NULL;
+    M.user = NULL;
+    M.rr = M.rw;
+    M.lost = 0;
+    ulk(&g_deliver);
+    if (M.inited) os_shutdown();
+    M.inited = 0;
+    ulk(&g_table);
+}
+
+NIO_API uint32_t nio_midi_refresh(void) {
+    lk(&g_table);
+    if (M.inited) refresh_locked();
+    const uint32_t g = M.gen;
+    ulk(&g_table);
+    return g;
+}
+
+NIO_API int32_t nio_midi_count(void) {
+    lk(&g_table);
+    const int32_t n = M.norder;
+    ulk(&g_table);
+    return n;
+}
+
+NIO_API int32_t nio_midi_get(int32_t i, nio_midi_device* out) {
+    if (!out) return NIO_ERR_BAD_ARG;
+    lk(&g_table);
+    if (i < 0 || i >= M.norder) {
+        ulk(&g_table);
+        return NIO_ERR_BAD_ARG;
+    }
+    const int s = M.order[i];
+    const mdev* d = &M.dev[s];
+    memset(out, 0, sizeof(*out));
+    copy_str(out->name, d->name[0] ? d->name : d->id, sizeof(out->name));
+    copy_str(out->id, d->id, sizeof(out->id));
+    out->open = d->open;
+    out->error = d->error;
+    out->slot = s;
+    out->present = d->present;
+    out->is_virtual = d->is_virtual;
+    out->os_error = d->os_error;
+    out->protocol = d->protocol ? d->protocol : 1;
+    copy_str(out->link, d->link, sizeof(out->link));
+    lk(&g_deliver);
+    out->messages = d->messages;
+    out->last_us = d->last_us;
+    ulk(&g_deliver);
+    ulk(&g_table);
+    return NIO_OK;
+}
+
+NIO_API int32_t nio_midi_open(const char* id) {
+    if (!id) return NIO_ERR_BAD_ARG;
+    lk(&g_table);
+    int s = find(id);
+    if (s >= 0 && M.dev[s].is_virtual) {
+        ulk(&g_table);
+        return NIO_OK;
+    }
+    if (!M.inited) {
+        ulk(&g_table);
+        return NIO_ERR_NOT_INITIALISED;
+    }
+    refresh_locked();
+    s = find(id);
+    if (s < 0 || !M.dev[s].present) {
+        ulk(&g_table);
+        return NIO_ERR_NOT_FOUND;
+    }
+    mdev* d = &M.dev[s];
+    if (d->open) {
+        ulk(&g_table);
+        return NIO_OK;
+    }
+    set_live(d, 1); /* before the system starts it: the first message is not lost */
+    const int32_t r = os_open(d, s);
+    if (r == NIO_OK) {
+        d->open = 1;
+        d->error = NIO_OK;
+        d->gone = 0;
+    } else {
+        set_live(d, 0);
+        d->error = r;
+    }
+    ulk(&g_table);
+    return r;
+}
+
+NIO_API int32_t nio_midi_close(const char* id) {
+    if (!id) return NIO_ERR_BAD_ARG;
+    lk(&g_table);
+    const int s = find(id);
+    if (s < 0 || !M.dev[s].listed) {
+        ulk(&g_table);
+        return NIO_ERR_NOT_FOUND;
+    }
+    mdev* d = &M.dev[s];
+    if (d->is_virtual || !d->present) {
+        forget(s);
+        refresh_locked();
+    } else {
+        close_dev(d);
+        d->error = NIO_OK;
+        d->os_error = 0;
+        d->gone = 0;
+    }
+    ulk(&g_table);
+    return NIO_OK;
+}
+
+NIO_API void nio_midi_close_all(void) {
+    lk(&g_table);
+    for (int i = 0; i < NIO_MIDI_MAX; i++) {
+        mdev* d = &M.dev[i];
+        if (!d->used) continue;
+        if (d->is_virtual || (!d->present && d->gone)) forget(i);
+        else {
+            close_dev(d);
+            d->error = NIO_OK;
+            d->os_error = 0;
+            d->gone = 0;
+        }
+    }
+    refresh_locked();
+    ulk(&g_table);
+}
+
+NIO_API void nio_midi_set_sinks(nio_midi1_fn midi1, nio_ump_fn ump, void* user) {
+    lk(&g_deliver); /* every sink call holds it: none is running once we have it */
+    M.midi1 = midi1;
+    M.ump = ump;
+    M.user = midi1 || ump ? user : NULL;
+    ulk(&g_deliver);
+}
+
+NIO_API int32_t nio_midi_current(int32_t* slot, int64_t* t_us) {
+    if (!t_delivering) return 0;
+    if (slot) *slot = t_slot;
+    if (t_us) *t_us = t_time;
+    return 1;
+}
+
+/* the slot of a virtual device for an injection (made when the id is no system input) */
+static int inject_slot(const char* id, int protocol) {
+    int s = find(id);
+    if (s < 0 || (!M.dev[s].is_virtual && !M.dev[s].present && !M.dev[s].open && !M.dev[s].listed)) {
+        if (s < 0) s = alloc_slot(id);
+        if (s < 0) return -1;
+        mdev* d = &M.dev[s];
+        d->is_virtual = 1;
+        d->present = 1;
+        d->open = 1;
+        d->protocol = protocol;
+        copy_str(d->name, id, sizeof(d->name));
+        set_live(d, 1);
+        refresh_locked(); /* lists it: the generation goes up */
+    }
+    return s;
+}
+
+NIO_API int32_t nio_midi_inject_ump(const char* id, const uint32_t* words, int32_t n) {
+    if (!id || !id[0] || (n > 0 && !words) || n < 0) return NIO_ERR_BAD_ARG;
+    lk(&g_table);
+    const int s = inject_slot(id, 2);
+    if (s < 0) {
+        ulk(&g_table);
+        return NIO_ERR_MIDI_FULL;
+    }
+    const int live = M.dev[s].open;
+    const uint32_t session = M.dev[s].session;
+    ulk(&g_table);
+    if (!live) return 0;
+    return nio_midi_deliver_ump(s, session, words, n, now_us());
+}
+
+NIO_API int32_t nio_midi2_status(char* out, int32_t max) {
+    if (!out || max <= 0) return NIO_ERR_BAD_ARG;
+#if defined(_WIN32)
+    copy_str(out, nio_midi_internal_inited() ? nio_wms_status() : "not started", (size_t)max);
+#else
+    out[0] = 0;
+#endif
+    return NIO_OK;
+}
+
+NIO_API int32_t nio_midi_inject(const char* id, const uint8_t* bytes, int32_t n) {
+    if (!id || !id[0] || (n > 0 && !bytes) || n < 0) return NIO_ERR_BAD_ARG;
+    lk(&g_table);
+    int s = find(id);
+    if (s < 0 || (!M.dev[s].is_virtual && !M.dev[s].present && !M.dev[s].open && !M.dev[s].listed)) {
+        if (s < 0) s = alloc_slot(id);
+        if (s < 0) {
+            ulk(&g_table);
+            return NIO_ERR_MIDI_FULL;
+        }
+        mdev* d = &M.dev[s];
+        d->is_virtual = 1;
+        d->present = 1;
+        d->open = 1;
+        d->protocol = 1;
+        copy_str(d->name, id, sizeof(d->name));
+        set_live(d, 1);
+        refresh_locked(); /* lists it: the generation goes up */
+    }
+    const int live = M.dev[s].open;
+    const uint32_t session = M.dev[s].session;
+    ulk(&g_table);
+    if (!live) return 0;
+    return deliver(s, session, bytes, n, now_us());
+}
+
+NIO_API int32_t nio_midi_events(nio_midi_event* out, int32_t max) {
+    if (!out || max <= 0) return 0;
+    int32_t k = 0;
+    lk(&g_deliver);
+    while (k < max && M.rr != M.rw) out[k++] = M.ring[M.rr++ % NIO_MIDI_RING];
+    ulk(&g_deliver);
+    return k;
+}
+
+NIO_API uint32_t nio_midi_events_lost(void) {
+    lk(&g_deliver);
+    const uint32_t n = M.lost;
+    ulk(&g_deliver);
+    return n;
+}
+
+/* ---- the test sink */
+
+#define NIO_TEST_SINK 65536
+static uint8_t g_tbuf[NIO_TEST_SINK];
+static int g_tlen;
+
+NIO_API int32_t nio_midi_test_sink(void* user, const uint8_t* packets, int32_t n) {
+    (void)user;
+    lk(&g_test);
+    int c = n;
+    if (c > NIO_TEST_SINK - g_tlen) c = NIO_TEST_SINK - g_tlen;
+    if (c > 0) {
+        memcpy(g_tbuf + g_tlen, packets, (size_t)c);
+        g_tlen += c;
+    }
+    ulk(&g_test);
+    return n;
+}
+
+NIO_API int32_t nio_midi_test_sink_read(uint8_t* out, int32_t max) {
+    if (!out || max <= 0) return 0;
+    lk(&g_test);
+    int c = g_tlen < max ? g_tlen : max;
+    memcpy(out, g_tbuf, (size_t)c);
+    memmove(g_tbuf, g_tbuf + c, (size_t)(g_tlen - c));
+    g_tlen -= c;
+    ulk(&g_test);
+    return c;
+}
+
+/* ---- the UMP test sink and test source */
+
+static uint32_t g_tubuf[NIO_TEST_SINK / 4];
+static int g_tulen;
+
+NIO_API int32_t nio_midi_test_ump_sink(void* user, const uint32_t* words, int32_t n) {
+    (void)user;
+    lk(&g_test);
+    int c = n;
+    if (c > (int)(NIO_TEST_SINK / 4) - g_tulen) c = (int)(NIO_TEST_SINK / 4) - g_tulen;
+    if (c > 0) {
+        memcpy(g_tubuf + g_tulen, words, (size_t)c * 4);
+        g_tulen += c;
+    }
+    ulk(&g_test);
+    return n;
+}
+
+NIO_API int32_t nio_midi_test_ump_sink_read(uint32_t* out, int32_t max) {
+    if (!out || max <= 0) return 0;
+    lk(&g_test);
+    int c = g_tulen < max ? g_tulen : max;
+    memcpy(out, g_tubuf, (size_t)c * 4);
+    memmove(g_tubuf, g_tubuf + c, (size_t)(g_tulen - c) * 4);
+    g_tulen -= c;
+    ulk(&g_test);
+    return c;
+}
+
+NIO_API int32_t nio_midi_test_ump_source(char* id_out, int32_t max) {
+    if (!id_out || max <= 0) return NIO_ERR_BAD_ARG;
+    if (!nio_midi_internal_inited()) return NIO_ERR_NOT_INITIALISED;
+#if defined(_WIN32)
+    nio_wms_diagnostic(1);
+    return nio_wms_test_source(id_out, max);
+#elif defined(__APPLE__)
+    if (!M.test_src) {
+        OSStatus s = MIDISourceCreateWithProtocol(M.client, M.cf_test, kMIDIProtocol_2_0, &M.test_src);
+        if (s != noErr) return NIO_ERR_MIDI_SYSTEM;
+    }
+    SInt32 uid = 0;
+    if (MIDIObjectGetIntegerProperty(M.test_src, kMIDIPropertyUniqueID, &uid) != noErr) return NIO_ERR_MIDI_SYSTEM;
+    snprintf(id_out, (size_t)max, "%d", (int)uid);
+    return NIO_OK;
+#else
+    return NIO_ERR_NOT_FOUND;
+#endif
+}
+
+NIO_API int32_t nio_midi_test_ump_send(const uint32_t* words, int32_t n) {
+    if (!words || n <= 0) return NIO_ERR_BAD_ARG;
+#if defined(_WIN32)
+    return nio_wms_test_send(words, n);
+#elif defined(__APPLE__)
+    if (!M.test_src) return NIO_ERR_NOT_FOUND;
+    uint8_t mem[2048];
+    MIDIEventList* el = (MIDIEventList*)mem;
+    MIDIEventPacket* p = MIDIEventListInit(el, kMIDIProtocol_2_0);
+    for (int i = 0; i < n && p;) {
+        const int w = nio_ump_words(words[i]);
+        if (i + w > n) break;
+        p = MIDIEventListAdd(el, sizeof(mem), p, 0, (ByteCount)w, words + i);
+        i += w;
+    }
+    return MIDIReceivedEventList(M.test_src, el) == noErr ? NIO_OK : NIO_ERR_MIDI_OPEN;
+#else
+    return NIO_ERR_NOT_FOUND;
+#endif
+}
+
+int nio_midi_internal_inited(void) {
+    lk(&g_table);
+    const int r = M.inited;
+    ulk(&g_table);
+    return r;
+}
+
+int nio_midi_internal_has_sink(void) {
+    lk(&g_deliver);
+    const int r = M.midi1 != NULL || M.ump != NULL;
+    ulk(&g_deliver);
+    return r;
+}

@@ -17,6 +17,10 @@ One native audio and MIDI library for desktop apps, with a C ABI for Dart FFI an
 - glitch accounting in one place: late wake-ups, slow callbacks, stalls, failures, the burst timing
   of the callbacks, one event log; a stream reopened on a storm of glitches; a stream whose device
   fails keeps running without it on request;
+- MIDI in (`include/nio_midi.h`): WinMM and Windows MIDI Services (UMP), CoreMIDI (MIDI 1.0 bytes
+  and MIDI 2.0 UMP), the ALSA sequencer; stable ids and slots, hot-plug by refresh; two sinks on the
+  driver's thread: MIDI 1.0 as USB-MIDI packets, and UMP (MIDI 2.0 untouched, MIDI 1.0 as type 2
+  when no MIDI 1.0 sink is set); injection of virtual inputs for tests; a monitor ring;
 - real-time scheduling: MMCSS "Pro Audio" at critical priority, a 1 ms timer while a stream is open,
   no power throttling (Windows); Core Audio's real-time IO thread.
 
@@ -31,7 +35,9 @@ queue, clock) for an app's own real-time code.
     ctest --test-dir build -C Release        # the self-test: null and fake backends only
     build/Release/nio_check --list           # this computer's devices (nothing is opened)
 
-Linux needs `libasound2-dev` for the headers only; ALSA is loaded at run time.
+Linux needs `libasound2-dev` (audio loads ALSA at run time; MIDI links the sequencer). Windows
+fetches Microsoft's Windows MIDI Services SDK package (pinned by its hash) at configure time for
+MIDI 2.0; its DLL and .pri (`NIO_MIDI2_FILES`) go next to the app's exe.
 
 ## Tests never open a real device
 

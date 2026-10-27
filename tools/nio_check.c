@@ -3,9 +3,11 @@
  *
  * nio_check: native-io's self-test, and the system's device list (nothing is opened).
  *   nio_check --selftest     the self-test on the null and fake backends; exit status: failures
+ *   nio_check --midi         the MIDI self-test (injected and virtual inputs; the system's listed, none opened)
  *   nio_check --list         the system's inputs and outputs: bus, USB IDs, periods, rates
  */
 #include "nio.h"
+#include "nio_midi.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,12 @@ int main(int argc, char** argv) {
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
         static char report[1 << 16];
         const int fails = nio_selftest(report, (int)sizeof(report));
+        fputs(report, stdout);
+        return fails;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--midi") == 0) {
+        static char report[1 << 16];
+        const int fails = nio_midi_selftest(report, (int)sizeof(report));
         fputs(report, stdout);
         return fails;
     }

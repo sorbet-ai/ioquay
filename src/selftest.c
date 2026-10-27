@@ -2,9 +2,12 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * nio_selftest: the timing, the ring, the event queue and the policy on a simulated clock, then
- * sessions on the null and fake backends (no real device is ever opened). */
+ * sessions on the null and fake backends (no real device is ever opened); nio_midi_selftest, the MIDI
+ * layer's (selftest_midi.c). */
 #include "nio.h"
+#include "nio_midi.h"
 #include "nio_util.h"
+#include "midi_internal.h"
 #include "policy.h"
 
 #include <math.h>
@@ -23,6 +26,7 @@ static void say(const char* fmt, ...) {
     vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
     int n = (int)strlen(line);
+    while (n > 0 && line[n - 1] == '\n') line[--n] = 0;
     if (g_rep && g_len + n + 2 < g_cap) {
         memcpy(g_rep + g_len, line, (size_t)n);
         g_len += n;
@@ -379,6 +383,18 @@ NIO_API int32_t nio_selftest(char* report, int32_t report_size) {
     test_policy();
     test_null_session();
     test_fake_session();
+    say("%d failure%s", g_fail, g_fail == 1 ? "" : "s");
+    return g_fail;
+}
+
+NIO_API int32_t nio_midi_selftest(char* report, int32_t report_size) {
+    g_rep = report;
+    g_cap = report_size;
+    g_len = 0;
+    g_fail = 0;
+    if (g_rep && g_cap > 0) g_rep[0] = 0;
+    say("native-io MIDI self-test (API %d)", nio_midi_api_version());
+    nio_selftest_midi(say, check);
     say("%d failure%s", g_fail, g_fail == 1 ? "" : "s");
     return g_fail;
 }
