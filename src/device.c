@@ -71,6 +71,7 @@ struct nio_stream {
     /* service thread */
     ma_device dev;
     int dev_open, on_null; /* on_null: the device failed, the null backend's device runs the callback (keep_running) */
+    int started;           /* the device runs (a stream opened paused waits for nio_stream_start) */
     nio_policy pol;
     void* evol;    /* an exclusive output's endpoint volume */
     void* wclock;  /* the output's IAudioClock */
@@ -716,6 +717,24 @@ static void publish_open(nio_stream* s, const char* id_text_s, const char* name,
     ma_mutex_unlock(&G.lock);
 }
 
+/* starts an opened device (service thread); on failure it is closed */
+static ma_result start_device(nio_stream* s) {
+    const ma_result r = ma_device_start(&s->dev);
+    if (r != MA_SUCCESS) {
+        nio_st(&s->closing, 1);
+        ma_device_uninit(&s->dev);
+        nio_st(&s->closing, 0);
+        s->dev_open = 0;
+        timer_follow();
+        return r;
+    }
+    s->started = 1;
+    s->wd_count = nio_ld(&s->callbacks);
+    s->wd_us = s->stall_us = nio_clock_us();
+    timer_follow();
+    return MA_SUCCESS;
+}
+
 /* opens the stream's device (service thread): the device, the policy, exclusive or shared */
 static void open_device(nio_stream* s) {
     const int capture = s->cfg.capture;
@@ -905,19 +924,17 @@ static void open_device(nio_stream* s) {
     ma_mutex_unlock(&G.lock);
     publish_open(s, idt, name, bus, dmin, ddef);
     log_event(s, NIO_EV_OPEN, nio_clock_us(), buffer, s->exclusive, s->rate);
-    r = ma_device_start(&s->dev);
+    s->started = 0;
+    if (s->cfg.paused) {
+        timer_follow();
+        return;
+    }
+    r = start_device(s);
     if (r != MA_SUCCESS) {
-        nio_st(&s->closing, 1);
-        ma_device_uninit(&s->dev);
-        nio_st(&s->closing, 0);
-        s->dev_open = 0;
         err = NIO_ERR_OPEN;
         os_result = r;
         goto failed;
     }
-    s->wd_count = nio_ld(&s->callbacks);
-    s->wd_us = s->stall_us = nio_clock_us();
-    timer_follow();
     return;
 
 failed:
@@ -968,6 +985,7 @@ static void open_null(nio_stream* s) {
     if (r != MA_SUCCESS) return;
     s->dev_open = 1;
     s->on_null = 1;
+    s->started = 1;
     s->exclusive = 0;
     s->rate = (int)s->dev.sampleRate;
     s->period = period;
@@ -1033,7 +1051,7 @@ static void do_close(void* arg) {
 static void service_stream(nio_stream* s) {
     drain(s);
     const int64_t now = nio_clock_us();
-    if (!s->dev_open) return;
+    if (!s->dev_open || !s->started) return;
     const uint32_t cnt = nio_ld(&s->callbacks);
     if (cnt != s->wd_count) {
         s->wd_count = cnt;
@@ -1236,6 +1254,35 @@ NIO_API nio_stream* nio_stream_open(const nio_stream_config* c, const nio_callba
 NIO_API void nio_stream_close(nio_stream* s) {
     if (!G.inited || !s) return;
     run_on_service(do_close, s);
+}
+
+typedef struct {
+    nio_stream* s;
+    int32_t rc;
+} start_req;
+
+static void do_start(void* arg) {
+    start_req* q = (start_req*)arg;
+    nio_stream* s = q->s;
+    q->rc = NIO_OK;
+    if (!s->dev_open || s->started) return;
+    const ma_result r = start_device(s);
+    if (r == MA_SUCCESS) return;
+    q->rc = NIO_ERR_OPEN;
+    ma_mutex_lock(&G.lock);
+    s->st.state = NIO_STREAM_FAILED;
+    s->st.error = NIO_ERR_OPEN;
+    s->st.os_result = r;
+    ma_mutex_unlock(&G.lock);
+    log_event(s, NIO_EV_FAILED, nio_clock_us(), r, NIO_ERR_OPEN, 0);
+    if (s->cfg.keep_running) open_null(s);
+}
+
+NIO_API int32_t nio_stream_start(nio_stream* s) {
+    if (!G.inited || !s) return NIO_ERR_BAD_ARG;
+    start_req q = {s, NIO_OK};
+    run_on_service(do_start, &q);
+    return q.rc;
 }
 
 NIO_API void nio_stream_measure(nio_stream* s, int32_t on) {

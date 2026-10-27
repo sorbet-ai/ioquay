@@ -124,6 +124,8 @@ typedef struct nio_stream_config {
     /* tests: a null or fake output applies this system volume (linear) as an exclusive output's */
     int32_t test_volume_on;
     float test_volume;
+    int32_t paused;           /* 1: opened, not started: nio_stream_start starts it (the app sets up what the
+                                 callback needs from what opened: its rate, its buffer) */
 } nio_stream_config;
 
 /* One buffer, given to the callback. */
@@ -169,6 +171,8 @@ typedef struct nio_stream nio_stream;
 NIO_API nio_stream* nio_stream_open(const nio_stream_config* c, const nio_callbacks* cb);
 /* Stops and closes it; no callback runs after this returns. */
 NIO_API void nio_stream_close(nio_stream* s);
+/* Starts a stream opened paused (on the service thread). NIO_OK, or NIO_ERR_OPEN (os_result: why). */
+NIO_API int32_t nio_stream_start(nio_stream* s);
 /* 1: an output reads where the device plays (dev_pos / dev_us) at every callback, not every 8th. */
 NIO_API void nio_stream_measure(nio_stream* s, int32_t on);
 

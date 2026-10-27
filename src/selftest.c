@@ -240,6 +240,23 @@ static void test_null_session(void) {
     nio_stream_close(s);
     free(p);
 
+    /* opened paused: no callback until it is started */
+    p = (out_probe*)calloc(1, sizeof(out_probe));
+    p->expect_gain = 1.0f;
+    c = out_config(256, 0);
+    c.paused = 1;
+    cb.user = p;
+    s = nio_stream_open(&c, &cb);
+    nio_sleep_ms(100);
+    const uint32_t before = p->fn_calls;
+    nio_stream_status_get(s, &st);
+    const int rate_known = st.rate == 48000 && st.period == 256;
+    const int32_t started = nio_stream_start(s);
+    nio_sleep_ms(100);
+    check(before == 0 && rate_known && started == NIO_OK && p->fn_calls > 3, "null: a stream opened paused: its rate and period known, no callback until started");
+    nio_stream_close(s);
+    free(p);
+
     /* a fade in of 10 ms: the first frames ramp from 1/480 */
     p = (out_probe*)calloc(1, sizeof(out_probe));
     p->expect_gain = 1.0f;
