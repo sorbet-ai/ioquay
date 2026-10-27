@@ -218,10 +218,11 @@ static void test_null_session(void) {
     free(p);
 
     /* an output asked exclusive, with a test system volume: the volume applied, nothing else */
-    nio_test_output_volume(0.5f);
     p = (out_probe*)calloc(1, sizeof(out_probe));
     p->expect_gain = 0.5f;
     c = out_config(256, 1);
+    c.test_volume_on = 1;
+    c.test_volume = 0.5f;
     cb.user = p;
     s = nio_stream_open(&c, &cb);
     nio_sleep_ms(200);
@@ -229,7 +230,6 @@ static void test_null_session(void) {
     check(st.volume == 0.5f && p->mismatch == 0 && p->post_calls > 3, "null: an exclusive output's system volume, exactly");
     nio_stream_close(s);
     free(p);
-    nio_test_output_volume(-1.0f);
 
     /* a fade in of 10 ms: the first frames ramp from 1/480 */
     p = (out_probe*)calloc(1, sizeof(out_probe));
@@ -298,23 +298,20 @@ static int went_shared(const nio_stream_status* st) { return !st->exclusive && s
 static void test_fake_session(void) {
     /* a Bluetooth endpoint that wakes every 20 ms: an exclusive 128 frames starts at its default
        period (480), glitches on the grid, doubles to 960 (20 ms) and plays clean there */
-    nio_test_endpoint(NIO_BUS_BLUETOOTH, 20.0);
-    check(nio_init(NIO_BACKEND_FAKE) == NIO_OK, "fake: init");
-    nio_device d;
-    int found = 0;
-    for (int i = 0; i < nio_device_count(0); i++)
-        if (nio_device_get(0, i, &d) == NIO_OK && strcmp(d.id, "fake-endpoint") == 0 && d.bus == NIO_BUS_BLUETOOTH && d.period_default == 480)
-            found = 1;
-    check(found, "fake: the endpoint is listed, Bluetooth, default period 10 ms");
+    check(nio_init(NIO_BACKEND_NULL) == NIO_OK, "fake: init");
     out_probe* p = (out_probe*)calloc(1, sizeof(out_probe));
     p->expect_gain = 1.0f;
     nio_stream_config c = out_config(128, 1);
     c.whole_buffers = 0;
+    c.fake = 1;
+    c.fake_bus = NIO_BUS_BLUETOOTH;
+    c.fake_wake_us = 20000;
     nio_callbacks cb = {out_fn, out_post, NULL, p};
     nio_stream* s = nio_stream_open(&c, &cb);
     nio_stream_status st;
     nio_stream_status_get(s, &st);
-    check(st.exclusive && st.period == 480 && st.note == NIO_NOTE_BT_FLOOR, "fake: Bluetooth exclusive starts at the default period");
+    check(st.exclusive && st.period == 480 && st.note == NIO_NOTE_BT_FLOOR && st.bus == NIO_BUS_BLUETOOTH && strcmp(st.device_id, "fake-endpoint") == 0,
+          "fake: Bluetooth exclusive starts at the default period");
     check(wait_for(s, raised, 3000), "fake: its glitches double the buffer (960 frames)");
     nio_stream_status_get(s, &st);
     const uint32_t g0 = st.glitches;
@@ -322,11 +319,9 @@ static void test_fake_session(void) {
     nio_stream_status_get(s, &st);
     check(st.glitches == g0 && st.learned == 960 && st.note == NIO_NOTE_BT_RAISED, "fake: and plays clean at 20 ms");
     nio_stream_close(s);
-    nio_shutdown();
 
     /* every 40 ms: past twice the default period, shared */
-    nio_test_endpoint(NIO_BUS_BLUETOOTH, 40.0);
-    nio_init(NIO_BACKEND_FAKE);
+    c.fake_wake_us = 40000;
     c.learned = 960; /* (what the app kept from the first stream) */
     s = nio_stream_open(&c, &cb);
     nio_stream_status_get(s, &st);
@@ -344,11 +339,10 @@ static void test_fake_session(void) {
     }
     check(pol && re, "fake: the policy's step and the reopen are in the event log");
     nio_stream_close(s);
-    nio_shutdown();
 
     /* a USB endpoint on the same grid: the buffer asked, glitches counted, no step */
-    nio_test_endpoint(NIO_BUS_USB, 20.0);
-    nio_init(NIO_BACKEND_FAKE);
+    c.fake_bus = NIO_BUS_USB;
+    c.fake_wake_us = 20000;
     c.learned = 0;
     s = nio_stream_open(&c, &cb);
     nio_sleep_ms(400);
@@ -361,8 +355,22 @@ static void test_fake_session(void) {
     nio_stream_status_get(s, &st);
     check(st.recoveries >= 1, "fake: a storm of them opens the stream again");
     nio_stream_close(s);
+
+    /* a null device under any backend: no device, real timing, the test volume */
+    c = out_config(256, 0);
+    c.null_device = 1;
+    c.test_volume_on = 1;
+    c.test_volume = 0.25f;
+    p->expect_gain = 0.25f;
+    p->got_first = 0;
+    p->mismatch = 0;
+    s = nio_stream_open(&c, &cb);
+    nio_sleep_ms(200);
+    nio_stream_status_get(s, &st);
+    check(st.state == NIO_STREAM_RUNNING && st.period == 256 && st.volume == 0.25f && p->mismatch == 0 && strcmp(st.device_id, "null") == 0,
+          "null device: runs on its own, the period asked, the test volume exactly");
+    nio_stream_close(s);
     nio_shutdown();
-    nio_test_endpoint(NIO_BUS_UNKNOWN, 0);
     free(p);
 }
 

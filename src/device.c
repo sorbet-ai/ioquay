@@ -147,9 +147,6 @@ static struct {
     /* tests */
     volatile uint32_t jit_us, jit_every, jit_out;
     volatile uint32_t tin_hz_bits, tin_amp_bits;
-    volatile uint32_t vol_test_bits;
-    volatile uint32_t fake_bus;
-    double fake_wake_ms;
 } G;
 
 static void copy_str(char* dst, const char* src, size_t cap) {
@@ -278,7 +275,7 @@ static void glitch(nio_stream* s, int32_t type, int64_t t_ns, int32_t a, int32_t
 
 /* the fake endpoint (tests): when this buffer would come on a radio waking every wake_ms */
 static void fake_grid(nio_stream* s, uint32_t n) {
-    const double wake_ns = G.fake_wake_ms * 1e6;
+    const double wake_ns = s->cfg.fake_wake_us * 1e3;
     const uint64_t period_ns = (uint64_t)(1e9 * n / s->rate);
     uint64_t at = (uint64_t)(1e9 * (double)(s->grid_k * n) / s->rate);
     if (wake_ns > 0) at = (uint64_t)(ceil((double)at / wake_ns) * wake_ns);
@@ -293,7 +290,7 @@ static void account(nio_stream* s, ma_device* d, uint32_t n, int64_t t0_ns) {
     const uint32_t now32 = (uint32_t)(t0_ns / 1000);
     const uint32_t gap = nio_timing_cb(&s->tm, n, now32);
     if (d->pContext->backend == ma_backend_null) {
-        if (G.backend == NIO_BACKEND_FAKE && !s->cfg.capture && !s->on_null) fake_grid(s, n);
+        if (s->cfg.fake && !s->cfg.capture && !s->on_null) fake_grid(s, n);
         return; /* (the null backend's timing is the test machine's: no glitches counted from it) */
     }
     const double period_us = s->rate > 0 ? 1e6 * s->period / s->rate : 0;
@@ -346,7 +343,7 @@ static void capture_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     float* x = (float*)in;
     const float tin_hz = nio_ldf(&G.tin_hz_bits);
     const int ch = (int)d->capture.channels;
-    if (x && tin_hz > 0 && G.backend != NIO_BACKEND_SYSTEM && s->scratch && n * (uint32_t)ch <= NIO_SCRATCH * 2) {
+    if (x && tin_hz > 0 && d->pContext->backend == ma_backend_null && s->scratch && n * (uint32_t)ch <= NIO_SCRATCH * 2) {
         /* nio_test_input: a known sine as the input (the null capture device gives silence) */
         const float a = nio_ldf(&G.tin_amp_bits);
         const double step = 2.0 * 3.14159265358979323846 * tin_hz / (double)d->sampleRate;
@@ -547,18 +544,18 @@ static void device_periods(ma_device_type type, const ma_device_id* id, int32_t*
 #endif
 }
 
-static void fake_endpoint(nio_device* d) {
+/* a fake endpoint's description (tests): smallest period 3 ms, default 10 ms */
+static void fake_endpoint(const nio_stream_config* c, nio_device* d) {
     memset(d, 0, sizeof(*d));
-    const int bus = (int)nio_ld(&G.fake_bus);
-    static const char* names[] = {"unknown", "usb", "bluetooth", "builtin", "hdmi", "virtual", "thunderbolt", "pci"};
-    snprintf(d->name, sizeof(d->name), "fake endpoint (%s)", names[bus >= 0 && bus < 8 ? bus : 0]);
-    copy_str(d->id, NIO_FAKE_ID, sizeof(d->id));
+    const int rate = c->rate > 0 ? c->rate : 48000;
+    copy_str(d->id, c->device[0] ? c->device : NIO_FAKE_ID, sizeof(d->id));
+    copy_str(d->name, d->id, sizeof(d->name));
     d->is_default = 1;
-    d->bus = bus;
-    d->period_min = 48000 * 3 / 1000;
-    d->period_default = 48000 / 100;
+    d->bus = c->fake_bus;
+    d->period_min = rate * 3 / 1000;
+    d->period_default = rate / 100;
     d->native_bits = -32;
-    d->native_rate = d->shared_rate = d->exclusive_rate = 48000;
+    d->native_rate = d->shared_rate = d->exclusive_rate = rate;
     d->native_channels = 2;
 }
 
@@ -574,7 +571,6 @@ static void do_enumerate(void* arg) {
             ma_device_info* list = capture ? pc : pp;
             const ma_uint32 n = capture ? cc : cp;
             for (ma_uint32 i = 0; i < n; i++) {
-                if (!capture && G.backend == NIO_BACKEND_FAKE) break;
                 nio_device* d = capture ? &caps[nc] : &plays[np];
                 if ((capture ? nc : np) >= NIO_MAXDEV) break;
                 memset(d, 0, sizeof(*d));
@@ -593,7 +589,6 @@ static void do_enumerate(void* arg) {
             }
         }
     }
-    if (G.backend == NIO_BACKEND_FAKE) fake_endpoint(&plays[np++]);
     ma_mutex_lock(&G.lock);
     memcpy(G.caps, caps, sizeof(nio_device) * (size_t)nc);
     memcpy(G.plays, plays, sizeof(nio_device) * (size_t)np);
@@ -731,15 +726,12 @@ static void open_device(nio_stream* s) {
     char idt[256], name[256];
     idt[0] = name[0] = 0;
     ma_result r = MA_ERROR;
-    const int fake = G.backend == NIO_BACKEND_FAKE && !capture;
+    const int fake = s->cfg.fake && !capture;
+    const int null_dev = (s->cfg.null_device || fake) && G.ctx_null_ok;
 
     if (fake) {
         nio_device fd;
-        fake_endpoint(&fd);
-        if (s->cfg.device[0] && strcmp(s->cfg.device, NIO_FAKE_ID) != 0 && strcmp(s->cfg.device, fd.name) != 0) {
-            err = NIO_ERR_NOT_FOUND;
-            goto failed;
-        }
+        fake_endpoint(&s->cfg, &fd);
         bus = fd.bus;
         dmin = fd.period_min;
         ddef = fd.period_default;
@@ -749,7 +741,11 @@ static void open_device(nio_stream* s) {
         const int f = nio_policy_frames(&s->pol, s->cfg.period, dmin, ddef);
         s->exclusive = s->cfg.exclusive && !nio_policy_shared_only(&s->pol);
         if (s->cfg.exclusive && !s->exclusive) excl_result = NIO_EXCL_POLICY;
-        r = init_device(s, &G.ctx, NULL, ma_share_mode_shared, s->exclusive ? f : ddef);
+        r = init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, s->exclusive ? f : ddef);
+    } else if (null_dev) {
+        copy_str(idt, "null", sizeof(idt));
+        copy_str(name, "no audio device", sizeof(name));
+        r = init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, s->cfg.period > 0 ? s->cfg.period : 256);
     } else {
         if (!find_device(capture, s->cfg.device, &id, &info, &found)) {
             err = NIO_ERR_NOT_FOUND;
@@ -837,7 +833,7 @@ static void open_device(nio_stream* s) {
     int32_t buffer = 0, lat = 0, period = 0;
     device_latency(&s->dev, capture, &period, &buffer, &lat);
     s->period = period;
-    if (!fake) {
+    if (!fake && !null_dev) {
         const ma_device_id* did = capture ? &s->dev.capture.id : &s->dev.playback.id;
         const char* dname = capture ? s->dev.capture.name : s->dev.playback.name;
         id_text(did, dname, idt);
@@ -877,9 +873,8 @@ static void open_device(nio_stream* s) {
         if (s->evol) {
             const float rv = nio_p_endpoint_volume_read(s->evol);
             v = rv >= 0 ? rv : 1.0f;
-        } else if (G.backend != NIO_BACKEND_SYSTEM && !capture && s->cfg.exclusive) {
-            const float t = nio_ldf(&G.vol_test_bits);
-            if (t >= 0) v = t;
+        } else if (s->dev.pContext->backend == ma_backend_null && !capture && s->cfg.test_volume_on) {
+            v = s->cfg.test_volume;
         }
         nio_stf(&s->vol_bits, v);
         s->vol_cur = v; /* the first block starts at the volume */
@@ -1077,9 +1072,6 @@ static void service_stream(nio_stream* s) {
     if (s->evol && s->exclusive) {
         const float v = nio_p_endpoint_volume_read(s->evol);
         nio_stf(&s->vol_bits, v < 0 ? 0.0f : v); /* (unreadable now: silent rather than loud) */
-    } else if (G.backend != NIO_BACKEND_SYSTEM && !s->cfg.capture && s->cfg.exclusive && !s->on_null) {
-        const float t = nio_ldf(&G.vol_test_bits);
-        nio_stf(&s->vol_bits, t >= 0 ? t : 1.0f);
     }
 }
 
@@ -1148,15 +1140,8 @@ NIO_API int32_t nio_sizeof(int32_t which) {
 
 NIO_API int32_t nio_init(int32_t backend) {
     if (G.inited) return NIO_OK;
-    const uint32_t keep_bus = G.fake_bus;
-    const double keep_wake = G.fake_wake_ms;
-    const uint32_t keep_vol = G.vol_test_bits;
     memset(&G, 0, sizeof(G));
-    G.fake_bus = keep_bus;
-    G.fake_wake_ms = keep_wake;
-    G.vol_test_bits = keep_vol;
-    if (G.vol_test_bits == 0) nio_stf(&G.vol_test_bits, -1.0f);
-    G.backend = backend == NIO_BACKEND_NULL || backend == NIO_BACKEND_FAKE ? backend : NIO_BACKEND_SYSTEM;
+    G.backend = backend == NIO_BACKEND_NULL ? NIO_BACKEND_NULL : NIO_BACKEND_SYSTEM;
     if (ma_mutex_init(&G.lock) != MA_SUCCESS) return NIO_ERR_NO_CONTEXT;
     if (ma_mutex_init(&G.call) != MA_SUCCESS) {
         ma_mutex_uninit(&G.lock);
@@ -1330,11 +1315,4 @@ NIO_API void nio_test_jitter(int32_t max_late_us, int32_t every_n, int32_t outpu
 NIO_API void nio_test_input(float hz, float amplitude) {
     nio_stf(&G.tin_amp_bits, amplitude);
     nio_stf(&G.tin_hz_bits, hz);
-}
-
-NIO_API void nio_test_output_volume(float volume) { nio_stf(&G.vol_test_bits, volume); }
-
-NIO_API void nio_test_endpoint(int32_t bus, double wake_ms) {
-    nio_st(&G.fake_bus, (uint32_t)(bus >= 0 ? bus : 0));
-    G.fake_wake_ms = wake_ms > 0 ? wake_ms : 0;
 }

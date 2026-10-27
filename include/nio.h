@@ -36,7 +36,8 @@ extern "C" {
 /* backends (nio_init) */
 #define NIO_BACKEND_SYSTEM 0 /* WASAPI, Core Audio, ALSA */
 #define NIO_BACKEND_NULL 1   /* silent devices with real timing (tests): miniaudio's null backend */
-#define NIO_BACKEND_FAKE 2   /* the null backend as a fake endpoint (tests): see nio_test_endpoint */
+/* (On either backend a stream can run on a null device of its own: nio_stream_config.null_device,
+ * and the fake endpoint for tests: .fake.) */
 
 /* errors */
 #define NIO_OK 0
@@ -111,7 +112,16 @@ typedef struct nio_stream_config {
     int32_t learned;          /* the policy's memory for this device from an earlier stream (status.learned):
                                  frames, -1 shared only, 0 nothing */
     int32_t whole_buffers;    /* 1: a callback per device buffer (miniaudio's noFixedSizedCallback), 0 fixed periods */
-    int32_t reserved[4];
+    int32_t null_device;      /* 1: a null device (no sound, real timing: an app without a device), whatever the backend */
+    /* tests: a null device as a fake endpoint: `device` its id ("" "fake-endpoint"), on fake_bus
+       (NIO_BUS_*), smallest period 3 ms, default 10 ms, exclusive allowed; fake_wake_us > 0: it
+       wakes at most that often (the times on a grid of that step, as a Bluetooth radio's bursts), so
+       a shorter period comes late, as WASAPI sees it, on the schedule's own clock (the same glitches
+       and policy steps on any machine) */
+    int32_t fake, fake_bus, fake_wake_us;
+    /* tests: a null or fake output applies this system volume (linear) as an exclusive output's */
+    int32_t test_volume_on;
+    float test_volume;
 } nio_stream_config;
 
 /* One buffer, given to the callback. */
@@ -254,23 +264,15 @@ NIO_API void nio_rt_info(int32_t* service_rt, int32_t* timer_1ms, int32_t* power
 /* CPU time of the calling thread (us, wraps), for measurements of a callback's thread. */
 NIO_API uint32_t nio_thread_cpu_us(void);
 
-/* ---------------------------------------------------------------- tests (null and fake backends) */
+/* ---------------------------------------------------------------- tests (null devices) */
 
 /* Every every_n-th input callback (and, with output 1, output callback) comes up to max_late_us
  * late (the callback sleeps). 0 off. */
 NIO_API void nio_test_jitter(int32_t max_late_us, int32_t every_n, int32_t output);
 /* The null input gives a sine of hz at amplitude on every channel instead of silence. hz 0: silence. */
 NIO_API void nio_test_input(float hz, float amplitude);
-/* An output asked exclusive applies this system volume (linear 0..1) as an exclusive output's.
- * < 0 (the default): none. */
-NIO_API void nio_test_output_volume(float volume);
-/* The fake backend's endpoint "fake-endpoint": its bus (NIO_BUS_*), smallest period 3 ms, default
- * 10 ms, exclusive allowed; wake_ms > 0: it wakes at most that often (the times on a grid of that
- * step, as a Bluetooth radio's bursts), so a shorter period comes late, as WASAPI sees it, on the
- * schedule's own clock (the same glitches on any machine). */
-NIO_API void nio_test_endpoint(int32_t bus, double wake_ms);
 
-/* Self-tests: the timing, the policy, the event log and sessions on the null and fake backends.
+/* Self-tests: the timing, the policy, the event log and sessions on null devices and fake endpoints.
  * Writes a report (lines) into report; returns the failures. Not while the app uses the library. */
 NIO_API int32_t nio_selftest(char* report, int32_t report_size);
 
