@@ -423,8 +423,9 @@ static int bluetooth_by_topology(const wchar_t* id, int capture) {
         IDeviceTopology_Release(top);
     }
     IMMDevice_Release(dev);
-    _wcsupr_s(text, 1024);
-    return wcsstr(text, L"BTHENUM") || wcsstr(text, L"BTHHFENUM") || wcsstr(text, L"BTHLE") || wcsstr(text, L"BLUETOOTH");
+    char u[2048];
+    nio_p_wide_to_utf8(text, u, (int)sizeof(u));
+    return nio_bus_from_text(u) == NIO_BUS_BLUETOOTH;
 }
 
 /* Walks up from the endpoint's device node: the first bus it hangs on says how it is connected (an
@@ -890,7 +891,7 @@ int nio_p_bus_alsa(const char* alsa_id, const char* name, int32_t* vid, int32_t*
     size_t i = 0;
     for (; name && name[i] && i < sizeof(low) - 1; i++) low[i] = (char)tolower((unsigned char)name[i]);
     low[i] = 0;
-    if (strstr(low, "bluez") || strstr(low, "bluetooth")) return NIO_BUS_BLUETOOTH;
+    if (strstr(low, "bluez") || nio_bus_from_text(low) == NIO_BUS_BLUETOOTH || nio_bus_from_text(alsa_id) == NIO_BUS_BLUETOOTH) return NIO_BUS_BLUETOOTH;
     int card = alsa_id ? alsa_card(alsa_id) : -1;
     if (card < 0) return NIO_BUS_UNKNOWN;
     char path[96], line[64];

@@ -287,6 +287,11 @@ NIO_API int32_t nio_shared_period(int32_t asked, int32_t fundamental, int32_t mi
 /* The exclusive buffer to open with: asked (0: the device's smallest), at least 16 and the device's
  * smallest; a Bluetooth device's at least its default period and what it learned. */
 NIO_API int32_t nio_exclusive_period(int32_t asked, int32_t period_min, int32_t period_default, int32_t bus, int32_t learned);
+/* The bus a device's identifiers name (any case): a device instance id, a devnode's enumerator, the
+ * device interface path of a kernel streaming filter, joined in one text. Bluetooth by its bus
+ * drivers (BTHENUM: A2DP, BTHHFENUM: hands-free, BTHLE*: LE Audio, BlueALSA), USB ("USB\", "\USB#",
+ * USB as the enumerator), built-in (HDAUDIO, INTELAUDIO); else NIO_BUS_UNKNOWN. */
+NIO_API int32_t nio_bus_from_text(const char* text);
 
 #ifdef __cplusplus
 }

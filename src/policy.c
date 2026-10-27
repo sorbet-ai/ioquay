@@ -5,6 +5,7 @@
 #include "policy.h"
 #include "nio.h"
 
+#include <ctype.h>
 #include <string.h>
 
 static int imax(int a, int b) { return a > b ? a : b; }
@@ -59,6 +60,20 @@ NIO_API int32_t nio_shared_period(int32_t asked, int32_t fundamental, int32_t mi
     int32_t p = min;
     while (p < asked && p + fundamental <= max) p += fundamental;
     return p;
+}
+
+NIO_API int32_t nio_bus_from_text(const char* text) {
+    char s[2048];
+    size_t n = 0;
+    s[n++] = '|';
+    for (; text && text[n - 1] && n < sizeof(s) - 2; n++) s[n] = (char)toupper((unsigned char)text[n - 1]);
+    s[n] = 0;
+    static const char* bt[] = {"BTHENUM", "BTHHFENUM", "BTHLE", "BLUETOOTH", "BLUEALSA"};
+    for (size_t k = 0; k < sizeof(bt) / sizeof(bt[0]); k++)
+        if (strstr(s, bt[k])) return NIO_BUS_BLUETOOTH;
+    if (strstr(s, "|USB|") || strstr(s, "|USB\\") || strstr(s, "\\USB#")) return NIO_BUS_USB;
+    if (strstr(s, "HDAUDIO") || strstr(s, "INTELAUDIO")) return NIO_BUS_BUILTIN;
+    return NIO_BUS_UNKNOWN;
 }
 
 NIO_API int32_t nio_exclusive_period(int32_t asked, int32_t period_min, int32_t period_default, int32_t bus, int32_t learned) {

@@ -117,6 +117,15 @@ static void test_policy(void) {
     check(nio_shared_period(128, 32, 128, 480) == 128, "shared period: the minimum when it is enough");
     check(nio_shared_period(1000, 48, 48, 480) == 480, "shared period: the largest there is");
     check(nio_shared_period(128, 0, 96, 480) == 96, "shared period: no fundamental, the minimum");
+    check(nio_bus_from_text("BTHENUM|{2}.\\\\?\\bthenum#{0000110b-0000-1000-8000-00805f9b34fb}_localmfg&0002#7&1a2b3c4d&0&001122334455_c00000000#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\src") == NIO_BUS_BLUETOOTH &&
+          nio_bus_from_text("|{2}.\\\\?\\bthhfenum#bthhfpaudio#8&2b8a0b4&0&97#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\singlelinewaveout") == NIO_BUS_BLUETOOTH &&
+          nio_bus_from_text("BTHLEDevice|") == NIO_BUS_BLUETOOTH &&
+          nio_bus_from_text("USB|{2}.\\\\?\\usb#vid_1235&pid_8211&mi_00#9&1c2b3d4&0&0000#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\speaker") == NIO_BUS_USB &&
+          nio_bus_from_text("HDAUDIO|{2}.\\\\?\\hdaudio#func_01&ven_10ec&dev_0257#4&2fd1ab66&0&0001#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\elineoutwave") == NIO_BUS_BUILTIN &&
+          nio_bus_from_text("USB\\VID_F055&PID_57C0\\5&1") == NIO_BUS_USB &&
+          nio_bus_from_text("bluealsa:DEV=00:11:22:33:44:55") == NIO_BUS_BLUETOOTH &&
+          nio_bus_from_text("|") == NIO_BUS_UNKNOWN,
+          "bus: Bluetooth (A2DP, hands-free, LE, BlueALSA), USB and built-in told apart by their bus drivers' names");
 }
 
 /* ---------------------------------------------------------------- sessions */
@@ -292,6 +301,15 @@ static int wait_for(nio_stream* s, int (*ok)(const nio_stream_status*), int ms) 
     return 0;
 }
 
+/* the stream's first policy step: to `to` frames (-1 shared) from `from` */
+static int first_policy(int stream, int to, int from) {
+    static nio_event ev[512];
+    const int n = nio_events(0, ev, 512);
+    for (int i = 0; i < n; i++)
+        if (ev[i].stream == stream && ev[i].type == NIO_EV_POLICY) return ev[i].a == to && ev[i].b == from;
+    return 0;
+}
+
 static int raised(const nio_stream_status* st) { return st->exclusive && st->period == 960 && st->recoveries >= 1; }
 static int went_shared(const nio_stream_status* st) { return !st->exclusive && st->learned == -1; }
 
@@ -309,10 +327,10 @@ static void test_fake_session(void) {
     nio_callbacks cb = {out_fn, out_post, NULL, p};
     nio_stream* s = nio_stream_open(&c, &cb);
     nio_stream_status st;
-    nio_stream_status_get(s, &st);
-    check(st.exclusive && st.period == 480 && st.note == NIO_NOTE_BT_FLOOR && st.bus == NIO_BUS_BLUETOOTH && strcmp(st.device_id, "fake-endpoint") == 0,
-          "fake: Bluetooth exclusive starts at the default period");
     check(wait_for(s, raised, 3000), "fake: its glitches double the buffer (960 frames)");
+    nio_stream_status_get(s, &st);
+    check(first_policy(nio_stream_number(s), 960, 480) && st.bus == NIO_BUS_BLUETOOTH && strcmp(st.device_id, "fake-endpoint") == 0,
+          "fake: Bluetooth exclusive started at the default period (480 frames: the first step's)");
     nio_stream_status_get(s, &st);
     const uint32_t g0 = st.glitches;
     nio_sleep_ms(300);
@@ -324,9 +342,8 @@ static void test_fake_session(void) {
     c.fake_wake_us = 40000;
     c.learned = 960; /* (what the app kept from the first stream) */
     s = nio_stream_open(&c, &cb);
-    nio_stream_status_get(s, &st);
-    check(st.exclusive && st.period == 960, "fake: the app's memory opens at 960");
     check(wait_for(s, went_shared, 3000), "fake: glitching at 960, it plays shared");
+    check(first_policy(nio_stream_number(s), -1, 960), "fake: the app's memory opened it at 960");
     nio_stream_status_get(s, &st);
     check(st.excl_result == NIO_EXCL_POLICY && st.note == NIO_NOTE_BT_SHARED && st.tried == 960 && st.period == 480,
           "fake: and says why (shared at the default period)");
