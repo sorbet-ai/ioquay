@@ -1,0 +1,8 @@
+native-io
+Copyright 2026 Sorbet AI
+
+The source in this repository is licensed under the Apache License, Version 2.0 (LICENSE).
+
+It builds with miniaudio 0.11.25 (third_party/miniaudio: Sorbet AI's fork,
+github.com/sorbet-ai/miniaudio, branch sorbet-0.11.25, with the patches its README-sorbet.md lists),
+Copyright 2025 David Reid, public domain or MIT No Attribution, at your choice.
