@@ -1285,6 +1285,13 @@ NIO_API int32_t nio_stream_start(nio_stream* s) {
     return q.rc;
 }
 
+NIO_API void nio_stream_test_volume(nio_stream* s, int32_t on, float volume) {
+    if (!s || s->cfg.capture || s->dev.pContext == NULL || s->dev.pContext->backend != ma_backend_null || s->on_null) return;
+    s->cfg.test_volume_on = on ? 1 : 0;
+    s->cfg.test_volume = volume;
+    nio_stf(&s->vol_bits, on ? volume : 1.0f);
+}
+
 NIO_API void nio_stream_measure(nio_stream* s, int32_t on) {
     if (s) nio_st(&s->measure, on ? 1u : 0u);
 }

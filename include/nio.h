@@ -173,6 +173,9 @@ NIO_API nio_stream* nio_stream_open(const nio_stream_config* c, const nio_callba
 NIO_API void nio_stream_close(nio_stream* s);
 /* Starts a stream opened paused (on the service thread). NIO_OK, or NIO_ERR_OPEN (os_result: why). */
 NIO_API int32_t nio_stream_start(nio_stream* s);
+/* Tests: a null or fake output's test system volume, now (as nio_stream_config.test_volume_on and
+ * .test_volume; ramped over the next buffer). */
+NIO_API void nio_stream_test_volume(nio_stream* s, int32_t on, float volume);
 /* 1: an output reads where the device plays (dev_pos / dev_us) at every callback, not every 8th. */
 NIO_API void nio_stream_measure(nio_stream* s, int32_t on);
 

@@ -3,8 +3,8 @@
 #
 # native-io: one native audio and MIDI library for an app (C ABI), on Sorbet AI's miniaudio fork
 # (third_party/miniaudio, a submodule pinned by commit).
-#   nio_static   the static library (an app links it into its own binary: define NIO_STATIC, or
-#                NIO_EXPORT to export its functions from the app's own shared library)
+#   nio_static   the static library (an app links it into its own binary)
+#   nio_objects  the objects with native-io's functions exported, for an app's own shared library
 #   nio          the shared library
 #   nio_check    the self-test (--selftest) and the system's device list (--list)
 #   ctest        the self-test on the null and fake backends (no real device is opened)
@@ -101,6 +101,12 @@ endfunction()
 add_library(nio_static STATIC ${_nio_src})
 nio_setup(nio_static PUBLIC)
 target_compile_definitions(nio_static PUBLIC NIO_STATIC)
+
+# the objects, to build into an app's own shared library that exports native-io's functions (a Dart
+# FFI library: Striso Live's striso_audio): target_link_libraries(<it> PRIVATE nio_objects)
+add_library(nio_objects OBJECT ${_nio_src})
+nio_setup(nio_objects PUBLIC)
+target_compile_definitions(nio_objects PUBLIC NIO_EXPORT)
 
 if(NIO_SHARED)
   add_library(nio SHARED ${_nio_src})
