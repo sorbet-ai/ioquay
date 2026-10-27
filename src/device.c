@@ -848,7 +848,14 @@ static void open_device(nio_stream* s) {
     }
 #if defined(_WIN32)
     if (s->dev.pContext->backend == ma_backend_wasapi && !capture) {
-        if (s->cfg.shared_queue > 0 && !s->exclusive) s->dev.wasapi.sharedQueueFrames = (ma_uint32)s->cfg.shared_queue * s->dev.wasapi.periodSizeInFramesPlayback;
+        if (s->cfg.shared_queue > 0 && !s->exclusive) {
+            /* periods queued at most: IAudioClient3's engine period, else (IAudioClient) at least the
+               device's default period, which the engine takes at each pass */
+            ma_uint32 per = s->dev.wasapi.periodSizeInFramesPlayback;
+            if (!s->dev.wasapi.sharedLowLatencyPlayback && ddef > 0 && per < (ma_uint32)ddef) per = (ma_uint32)ddef;
+            s->dev.wasapi.sharedQueueFrames = (ma_uint32)s->cfg.shared_queue * per;
+            s->period = (int)per; /* (what the app writes per wake-up) */
+        }
         s->wclock = nio_p_wasapi_clock_open(s->dev.wasapi.pAudioClientPlayback);
     }
 #endif
