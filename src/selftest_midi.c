@@ -369,6 +369,66 @@ static void test_ump_system(void) {
     if (!was) nio_midi_shutdown();
 }
 
+/* ---------------------------------------------------------------- a sink that refuses */
+
+/* as sv_midi_write when the board has not read its last ones: all or none; refuses g_refuse more
+ * calls (-1: every call) */
+static volatile int32_t g_refuse;
+static volatile uint32_t g_refused;
+static int32_t refusing_sink(void* user, const uint8_t* packets, int32_t n) {
+    (void)user;
+    const int32_t r = nio_ld((volatile uint32_t*)&g_refuse);
+    if (r != 0) {
+        if (r > 0) nio_st((volatile uint32_t*)&g_refuse, (uint32_t)(r - 1));
+        nio_inc(&g_refused);
+        return 0;
+    }
+    return nio_midi_test_sink(NULL, packets, n);
+}
+
+static void test_refusing_sink(void) {
+    uint8_t got[256];
+    while (sink_take(got, sizeof(got)) > 0) {}
+    nio_midi_event ev[64];
+    const uint32_t lost0 = nio_midi_sink_lost();
+    nio_midi_set_sinks(refusing_sink, NULL, NULL);
+
+    /* refused 20 times: written again each millisecond, then taken whole and in order, none lost */
+    static const uint8_t a[] = {0x90, 0x3C, 0x64, 0x80, 0x3C, 0x00};
+    static const uint8_t want[] = {0x09, 0x90, 0x3C, 0x64, 0x08, 0x80, 0x3C, 0x00};
+    nio_st((volatile uint32_t*)&g_refuse, 20);
+    nio_st(&g_refused, 0);
+    const uint64_t t0 = nio_clock_us();
+    (void)nio_midi_inject("selftest-r", a, (int32_t)sizeof(a));
+    const uint64_t waited = nio_clock_us() - t0;
+    const int n = sink_take(got, sizeof(got));
+    char line[200];
+    snprintf(line, sizeof(line), "midi sink refusing 20 times: written again (%u tries, %.1f ms), then taken whole, in order, none lost", (unsigned)nio_ld(&g_refused),
+             (double)waited / 1000.0);
+    check(nio_ld(&g_refused) == 20 && n == (int)sizeof(want) && memcmp(got, want, sizeof(want)) == 0 && nio_midi_sink_lost() == lost0 && waited >= 15000, line);
+
+    /* refusing every call: the input waits NIO_MIDI_SINK_WAIT_MS, then the batch is lost whole and
+     * counted (2 packets); nothing of it reached the sink */
+    nio_st((volatile uint32_t*)&g_refuse, (uint32_t)-1);
+    const uint64_t t1 = nio_clock_us();
+    (void)nio_midi_inject("selftest-r", a, (int32_t)sizeof(a));
+    const uint64_t w1 = nio_clock_us() - t1;
+    nio_st((volatile uint32_t*)&g_refuse, 0);
+    snprintf(line, sizeof(line), "midi sink refusing always: given up after %.0f ms (%d), the batch lost whole and counted", (double)w1 / 1000.0, NIO_MIDI_SINK_WAIT_MS);
+    check(nio_midi_sink_lost() == lost0 + 2 && sink_take(got, sizeof(got)) == 0 && w1 >= (uint64_t)NIO_MIDI_SINK_WAIT_MS * 1000 && w1 < (uint64_t)NIO_MIDI_SINK_WAIT_MS * 1000 + 200000, line);
+
+    /* the test sink itself takes all or none */
+    static uint8_t fill[65536];
+    while (sink_take(got, sizeof(got)) > 0) {}
+    check(nio_midi_test_sink(NULL, fill, 65532) == 65532 && nio_midi_test_sink(NULL, fill, 8) == 0 && nio_midi_test_sink(NULL, fill, 4) == 4,
+          "midi test sink: all or none, 0 when it does not fit (as sv_midi_write)");
+    while (nio_midi_test_sink_read(fill, (int32_t)sizeof(fill)) > 0) {}
+
+    while (nio_midi_events(ev, 64) > 0) {}
+    nio_midi_set_sinks(NULL, NULL, NULL);
+    nio_midi_close("selftest-r");
+}
+
 void nio_selftest_midi(void (*say_fn)(const char* fmt, ...), void (*check_fn)(int ok, const char* what)) {
     say = say_fn;
     check = check_fn;
@@ -377,6 +437,7 @@ void nio_selftest_midi(void (*say_fn)(const char* fmt, ...), void (*check_fn)(in
         check(0, "midi: a sink is set (the library is in use): inject and swap skipped");
     } else {
         test_inject();
+        test_refusing_sink();
         test_swap();
         test_ump();
         test_type2();

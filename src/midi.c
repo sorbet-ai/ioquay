@@ -152,7 +152,7 @@ static struct {
     nio_ump_fn ump;
     void* user;
     nio_midi_event ring[NIO_MIDI_RING];
-    uint32_t rw, rr, lost;
+    uint32_t rw, rr, lost, sink_lost;
 #if defined(__APPLE__)
     MIDIClientRef client;
     MIDIPortRef port, port2; /* MIDI 1.0 bytes; MIDI 2.0 UMP */
@@ -202,6 +202,27 @@ static void ring_push(int slot, const uint8_t* pk, int64_t t) {
     M.rw++;
 }
 
+/* n bytes of packets to the midi1 sink (g_deliver held): it takes all or none; none (0) is the
+   receiver's room full (sv_midi_write: the board's unsent MIDI), so they are written again every
+   millisecond while it drains, the lock let go of meanwhile (a sink switched in between gets them;
+   the previous one is no longer called), for up to NIO_MIDI_SINK_WAIT_MS; only past that are they
+   lost, counted (nio_midi_sink_lost). Never a part of a batch. */
+static void to_midi1(const uint8_t* pk, int n) {
+    /* (by the clock: a 1 ms sleep is 15.6 ms on Windows without a 1 ms timer period, so 500 tries
+       were 8 s) */
+    const int64_t until = nio_clock_us() + (int64_t)NIO_MIDI_SINK_WAIT_MS * 1000;
+    while (M.midi1) {
+        if (M.midi1(M.user, pk, n) != 0) return;
+        if (nio_clock_us() >= until) {
+            M.sink_lost += (uint32_t)(n / 4);
+            return;
+        }
+        ulk(&g_deliver);
+        nio_sleep_ms(1);
+        lk(&g_deliver);
+    }
+}
+
 /* bytes of one input (slot, session) through its parser to the sink and the monitor */
 static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int64_t t) {
     if (slot < 0 || slot >= NIO_MIDI_MAX) return 0;
@@ -224,7 +245,7 @@ static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int6
             t_time = t;
             t_delivering = 1;
             if (M.midi1) {
-                M.midi1(M.user, pk, 4 * k);
+                to_midi1(pk, 4 * k);
             } else if (M.ump) {
                 /* MIDI 1.0 in UMP: type 2, group 0, the status and data bytes */
                 uint32_t w[64];
@@ -1192,16 +1213,23 @@ NIO_API uint32_t nio_midi_events_lost(void) {
 static uint8_t g_tbuf[NIO_TEST_SINK];
 static int g_tlen;
 
+/* all or none, as sv_midi_write: 0 when the packets do not fit */
 NIO_API int32_t nio_midi_test_sink(void* user, const uint8_t* packets, int32_t n) {
     (void)user;
     lk(&g_test);
-    int c = n;
-    if (c > NIO_TEST_SINK - g_tlen) c = NIO_TEST_SINK - g_tlen;
-    if (c > 0) {
-        memcpy(g_tbuf + g_tlen, packets, (size_t)c);
-        g_tlen += c;
+    const int fits = n > 0 && n <= NIO_TEST_SINK - g_tlen;
+    if (fits) {
+        memcpy(g_tbuf + g_tlen, packets, (size_t)n);
+        g_tlen += n;
     }
     ulk(&g_test);
+    return fits ? n : 0;
+}
+
+NIO_API uint32_t nio_midi_sink_lost(void) {
+    lk(&g_deliver);
+    const uint32_t n = M.sink_lost;
+    ulk(&g_deliver);
     return n;
 }
 

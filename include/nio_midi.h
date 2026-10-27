@@ -50,7 +50,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a struct or a function below changes. */
-#define NIO_MIDI_API_VERSION 1
+#define NIO_MIDI_API_VERSION 2
 
 /* errors (besides NIO_OK, NIO_ERR_NOT_FOUND, NIO_ERR_BAD_ARG, NIO_ERR_NOT_INITIALISED of nio.h) */
 #define NIO_ERR_MIDI_IN_USE -20 /* Windows: another program has that input open (MMSYSERR_ALLOCATED) */
@@ -124,14 +124,21 @@ NIO_API int32_t nio_midi_close(const char* id);
 NIO_API void nio_midi_close_all(void);
 
 /* The sinks, called on the driver's thread, one call per batch the driver delivered (WinMM: one
- * message; CoreMIDI: up to a packet list). Return values are ignored. Either may be NULL: then
- * the messages are counted and monitored (and a MIDI 1.0 input's go to ump as type 2 when only
- * midi1 is NULL). nio_midi_set_sinks returns only when no call to the previous sinks is still
- * running (it takes the delivery lock, which every sink call holds), so the caller can destroy
- * the previous user right after. Works without nio_midi_init. */
+ * message; CoreMIDI: up to a packet list). midi1 takes all n bytes or none, as sv_midi_write does: 0
+ * for n > 0 is "not taken" (the receiver's room is full, e.g. the board's unsent MIDI). The packets
+ * are then written again every millisecond while it drains, for up to NIO_MIDI_SINK_WAIT_MS (the
+ * input waits meanwhile, the delivery lock let go of between tries); only past that are they lost
+ * (nio_midi_sink_lost counts them), never a part of a batch. ump's return value is ignored.
+ * Either may be NULL: then the messages are counted and monitored (and a MIDI 1.0 input's go to
+ * ump as type 2 when only midi1 is NULL). nio_midi_set_sinks returns only when no call to the
+ * previous sinks is still running (it takes the delivery lock, which every sink call holds), so
+ * the caller can destroy the previous user right after. Works without nio_midi_init. */
 typedef int32_t (*nio_midi1_fn)(void* user, const uint8_t* packets, int32_t n); /* n bytes, a multiple of 4 */
 typedef int32_t (*nio_ump_fn)(void* user, const uint32_t* words, int32_t n);    /* n words of whole packets */
 NIO_API void nio_midi_set_sinks(nio_midi1_fn midi1, nio_ump_fn ump, void* user);
+#define NIO_MIDI_SINK_WAIT_MS 500
+/* Packets the midi1 sink never took in NIO_MIDI_SINK_WAIT_MS, since the start. */
+NIO_API uint32_t nio_midi_sink_lost(void);
 /* Inside a sink call: the input's slot and the delivery's time (nio_clock_us). 0 elsewhere. */
 NIO_API int32_t nio_midi_current(int32_t* slot, int64_t* t_us);
 
@@ -154,7 +161,8 @@ NIO_API int32_t nio_midi2_status(char* out, int32_t max);
 NIO_API int32_t nio_midi_events(nio_midi_event* out, int32_t max);
 NIO_API uint32_t nio_midi_events_lost(void);
 
-/* Tests: sinks that record what they get (up to 64 KB each, the rest is dropped); their addresses
+/* Tests: sinks that record what they get (up to 64 KB each; nio_midi_test_sink takes a call all or
+ * none, as sv_midi_write: 0 when it does not fit, the ump one drops the rest); their addresses
  * are the symbols' (dart:ffi: lib.lookup('nio_midi_test_sink').address). The _read functions take
  * up to max recorded bytes / words (oldest first) and return how many. */
 NIO_API int32_t nio_midi_test_sink(void* user, const uint8_t* packets, int32_t n);
