@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Sorbet AI
 // SPDX-License-Identifier: Apache-2.0
 //
-// native-io's MIDI 2.0 side on Windows: Windows MIDI Services (the in-box MIDI 2.0 service of
+// ioquay's MIDI 2.0 side on Windows: Windows MIDI Services (the in-box MIDI 2.0 service of
 // Windows 11, midisrv, and its client SDK Windows.Devices.Midi2). UMP-native endpoints (MIDI 2.0
 // devices) are listed next to WinMM's MIDI 1.0 inputs; their Universal MIDI Packets go from the
 // service's callback thread, untouched, to the library's UMP delivery (the ump sink).
@@ -9,7 +9,7 @@
 // The SDK's implementation (Windows.Devices.Midi2.dll) is app-local, next to the exe: C++/WinRT
 // finds an activation factory there when the class is not registered (its reg-free fallback), and
 // an in-box copy (once Windows ships one) is used when it is. Without the service or the DLL there
-// is no MIDI 2.0 here (nio_wms_init says why) and MIDI 1.0 goes through WinMM as before.
+// is no MIDI 2.0 here (ioq_wms_init says why) and MIDI 1.0 goes through WinMM as before.
 //
 // Every SDK call runs on one thread of its own in the multi-threaded apartment (the caller may be
 // an STA thread, e.g. Flutter's). That thread lives as long as the process: C++/WinRT caches the
@@ -33,8 +33,8 @@
 extern "C" {
 #include "midi_internal.h"
 #include "platform.h"
-#include "nio_util.h"
-#include "nio_midi.h"
+#include "ioquay_util.h"
+#include "ioquay_midi.h"
 }
 
 using namespace winrt;
@@ -98,7 +98,7 @@ Worker& g_worker = *new Worker();
 bool g_on = false;
 std::string g_why = "not started";
 MidiSession g_session{nullptr};
-Conn g_conn[NIO_MIDI_MAX];
+Conn g_conn[IOQ_MIDI_MAX];
 int g_diagnostic = 0;
 // tests: the loopback's sending side
 MidiEndpointConnection g_test_out{nullptr};
@@ -138,13 +138,13 @@ static void search_next_to_this_library(void) {
     AddDllDirectory(path);
 }
 
-extern "C" int nio_wms_init(void) {
+extern "C" int ioq_wms_init(void) {
     if (g_on) return 1;
     search_next_to_this_library();
     g_worker.start();
     g_worker.run([] {
         try {
-            g_session = MidiSession::Create(winrt::to_hstring(nio_midi_internal_client()));
+            g_session = MidiSession::Create(winrt::to_hstring(ioq_midi_internal_client()));
             g_on = g_session != nullptr;
             g_why = g_on ? "" : "Windows MIDI Services did not open a session";
         } catch (hresult_error const& e) {
@@ -158,9 +158,9 @@ extern "C" int nio_wms_init(void) {
     return g_on ? 1 : 0;
 }
 
-extern "C" const char* nio_wms_status(void) { return g_why.c_str(); }
+extern "C" const char* ioq_wms_status(void) { return g_why.c_str(); }
 
-extern "C" void nio_wms_shutdown(void) {
+extern "C" void ioq_wms_shutdown(void) {
     if (!g_on) return;
     g_worker.run([] {
         try {
@@ -184,13 +184,13 @@ extern "C" void nio_wms_shutdown(void) {
     g_why = "not started";
 }
 
-extern "C" void nio_wms_diagnostic(int on) { g_diagnostic = on; }
+extern "C" void ioq_wms_diagnostic(int on) { g_diagnostic = on; }
 
 static winrt::Windows::Devices::Midi2::Enumeration::Midi1PortFlow MidiEndpointDeviceInformationFilters_Midi1Source() {
     return winrt::Windows::Devices::Midi2::Enumeration::Midi1PortFlow::MidiMessageSource;
 }
 
-extern "C" int nio_wms_enumerate(nio_wms_endpoint* out, int max) {
+extern "C" int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
     if (!g_on) return 0;
     int k = 0;
     g_worker.run([&] {
@@ -215,7 +215,7 @@ extern "C" int nio_wms_enumerate(nio_wms_endpoint* out, int max) {
                 try {
                     for (auto const& p : winrt::Windows::Devices::Midi2::Enumeration::Legacy::MidiLegacyPortDeviceInformation::FindAllForAssociatedEndpoint(
                              e.EndpointDeviceId(), MidiEndpointDeviceInformationFilters_Midi1Source())) {
-                        if (out[k].midi1_count >= NIO_WMS_MIDI1_MAX) break;
+                        if (out[k].midi1_count >= IOQ_WMS_MIDI1_MAX) break;
                         const int j = out[k].midi1_count++;
                         out[k].midi1_number[j] = (int)p.Number();
                         const std::string pn = utf8(p.Name());
@@ -232,9 +232,9 @@ extern "C" int nio_wms_enumerate(nio_wms_endpoint* out, int max) {
     return k;
 }
 
-extern "C" int nio_wms_open(const char* id, int slot, uint32_t session) {
-    if (!g_on || slot < 0 || slot >= NIO_MIDI_MAX || strncmp(id, kPrefix, strlen(kPrefix)) != 0) return NIO_ERR_NOT_FOUND;
-    int32_t r = NIO_ERR_MIDI_OPEN;
+extern "C" int ioq_wms_open(const char* id, int slot, uint32_t session) {
+    if (!g_on || slot < 0 || slot >= IOQ_MIDI_MAX || strncmp(id, kPrefix, strlen(kPrefix)) != 0) return IOQ_ERR_NOT_FOUND;
+    int32_t r = IOQ_ERR_MIDI_OPEN;
     g_worker.run([&] {
         try {
             Conn& k = g_conn[slot];
@@ -245,13 +245,13 @@ extern "C" int nio_wms_open(const char* id, int slot, uint32_t session) {
             }
             auto c = g_session.CreateEndpointConnection(wide(id + strlen(kPrefix)));
             if (!c) {
-                r = NIO_ERR_NOT_FOUND;
+                r = IOQ_ERR_NOT_FOUND;
                 return;
             }
             k.token = c.MessageReceived([slot, session](IMidiMessageReceivedEventSource const&, MidiMessageReceivedEventArgs const& args) {
                 uint32_t w[4] = {0, 0, 0, 0};
                 const uint8_t n = args.FillWords(w[0], w[1], w[2], w[3]);
-                if (n > 0 && n <= 4) nio_midi_deliver_ump(slot, session, w, n, (int64_t)nio_clock_us());
+                if (n > 0 && n <= 4) ioq_midi_deliver_ump(slot, session, w, n, (int64_t)ioq_clock_us());
             });
             if (!c.Open()) {
                 c.MessageReceived(k.token);
@@ -259,16 +259,16 @@ extern "C" int nio_wms_open(const char* id, int slot, uint32_t session) {
                 return;
             }
             k.c = c;
-            r = NIO_OK;
+            r = IOQ_OK;
         } catch (...) {
-            r = NIO_ERR_MIDI_OPEN;
+            r = IOQ_ERR_MIDI_OPEN;
         }
     });
     return r;
 }
 
-extern "C" void nio_wms_close(int slot) {
-    if (!g_on || slot < 0 || slot >= NIO_MIDI_MAX) return;
+extern "C" void ioq_wms_close(int slot) {
+    if (!g_on || slot < 0 || slot >= IOQ_MIDI_MAX) return;
     g_worker.run([slot] {
         try {
             Conn& k = g_conn[slot];
@@ -283,9 +283,9 @@ extern "C" void nio_wms_close(int slot) {
 
 // tests: the diagnostic loopback (Service Test Loopback A sends, B receives): the id of B as an
 // input, and A opened to send
-extern "C" int nio_wms_test_source(char* id_out, int max) {
-    if (!g_on) return NIO_ERR_MIDI_SYSTEM;
-    int32_t r = NIO_ERR_NOT_FOUND;
+extern "C" int ioq_wms_test_source(char* id_out, int max) {
+    if (!g_on) return IOQ_ERR_MIDI_SYSTEM;
+    int32_t r = IOQ_ERR_NOT_FOUND;
     g_worker.run([&] {
         try {
             hstring a, b;
@@ -299,30 +299,30 @@ extern "C" int nio_wms_test_source(char* id_out, int max) {
                 g_test_out = g_session.CreateEndpointConnection(a);
                 if (!g_test_out || !g_test_out.Open()) {
                     g_test_out = nullptr;
-                    r = NIO_ERR_MIDI_OPEN;
+                    r = IOQ_ERR_MIDI_OPEN;
                     return;
                 }
             }
             const std::string id = kPrefix + utf8(b);
             if ((int)id.size() >= max) return;
             strcpy(id_out, id.c_str());
-            r = NIO_OK;
+            r = IOQ_OK;
         } catch (...) {
-            r = NIO_ERR_MIDI_OPEN;
+            r = IOQ_ERR_MIDI_OPEN;
         }
     });
     return r;
 }
 
-extern "C" int nio_wms_test_send(const uint32_t* words, int n) {
-    if (!g_on || !g_test_out) return NIO_ERR_NOT_FOUND;
-    int32_t r = NIO_OK;
+extern "C" int ioq_wms_test_send(const uint32_t* words, int n) {
+    if (!g_on || !g_test_out) return IOQ_ERR_NOT_FOUND;
+    int32_t r = IOQ_OK;
     g_worker.run([&] {
         try {
             const auto res = g_test_out.SendMultipleMessagesWordArray(0, 0, (uint32_t)n, array_view<uint32_t const>(words, words + n));
-            if ((static_cast<uint32_t>(res) & 0x80000000u) == 0) r = NIO_ERR_MIDI_OPEN;
+            if ((static_cast<uint32_t>(res) & 0x80000000u) == 0) r = IOQ_ERR_MIDI_OPEN;
         } catch (...) {
-            r = NIO_ERR_MIDI_OPEN;
+            r = IOQ_ERR_MIDI_OPEN;
         }
     });
     return r;

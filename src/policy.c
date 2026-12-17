@@ -3,66 +3,66 @@
  *
  * The period, exclusive and Bluetooth policy: see policy.h. */
 #include "policy.h"
-#include "nio.h"
+#include "ioquay.h"
 
 #include <ctype.h>
 #include <string.h>
 
 static int imax(int a, int b) { return a > b ? a : b; }
 
-void nio_policy_device(nio_policy* p, const char* id, int bus, int learned) {
+void ioq_policy_device(ioq_policy* p, const char* id, int bus, int learned) {
     if (strcmp(id, p->id) != 0 || bus != p->bus) {
         size_t n = strlen(id);
         if (n >= sizeof(p->id)) n = sizeof(p->id) - 1;
         memcpy(p->id, id, n);
         p->id[n] = 0;
         p->bus = bus;
-        p->learned = bus == NIO_BUS_BLUETOOTH ? learned : 0;
+        p->learned = bus == IOQ_BUS_BLUETOOTH ? learned : 0;
         p->tried = 0;
     }
     p->n = 0;
 }
 
-int nio_policy_frames(nio_policy* p, int asked, int dev_min, int dev_default) {
+int ioq_policy_frames(ioq_policy* p, int asked, int dev_min, int dev_default) {
     int a = asked > 0 ? imax(asked, 16) : dev_min;
     a = imax(a, dev_min);
     if (a <= 0) a = 16;
     p->ceiling = 2 * imax(dev_default, dev_min);
-    if (p->bus != NIO_BUS_BLUETOOTH) return a;
+    if (p->bus != IOQ_BUS_BLUETOOTH) return a;
     return imax(imax(a, dev_default), p->learned);
 }
 
-int nio_policy_shared_only(const nio_policy* p) { return p->bus == NIO_BUS_BLUETOOTH && p->learned < 0; }
+int ioq_policy_shared_only(const ioq_policy* p) { return p->bus == IOQ_BUS_BLUETOOTH && p->learned < 0; }
 
-int nio_policy_glitch(nio_policy* p, int64_t t, int frames) {
-    if (p->bus != NIO_BUS_BLUETOOTH) return NIO_POLICY_NONE;
-    p->t[p->n++ % NIO_POLICY_GLITCHES] = t;
-    if (p->n < NIO_POLICY_GLITCHES || t - p->t[p->n % NIO_POLICY_GLITCHES] > NIO_POLICY_WINDOW_NS) return NIO_POLICY_NONE;
+int ioq_policy_glitch(ioq_policy* p, int64_t t, int frames) {
+    if (p->bus != IOQ_BUS_BLUETOOTH) return IOQ_POLICY_NONE;
+    p->t[p->n++ % IOQ_POLICY_GLITCHES] = t;
+    if (p->n < IOQ_POLICY_GLITCHES || t - p->t[p->n % IOQ_POLICY_GLITCHES] > IOQ_POLICY_WINDOW_NS) return IOQ_POLICY_NONE;
     p->n = 0;
     p->tried = frames;
     if (frames * 2 > p->ceiling) {
         p->learned = -1;
-        return NIO_POLICY_SHARED;
+        return IOQ_POLICY_SHARED;
     }
     p->learned = frames * 2;
-    return NIO_POLICY_STEP_UP;
+    return IOQ_POLICY_STEP_UP;
 }
 
-int nio_policy_note(const nio_policy* p, int exclusive_wanted) {
-    if (p->bus != NIO_BUS_BLUETOOTH || !exclusive_wanted) return NIO_NOTE_NONE;
-    if (p->learned < 0) return NIO_NOTE_BT_SHARED;
-    if (p->learned > 0) return NIO_NOTE_BT_RAISED;
-    return NIO_NOTE_BT_FLOOR;
+int ioq_policy_note(const ioq_policy* p, int exclusive_wanted) {
+    if (p->bus != IOQ_BUS_BLUETOOTH || !exclusive_wanted) return IOQ_NOTE_NONE;
+    if (p->learned < 0) return IOQ_NOTE_BT_SHARED;
+    if (p->learned > 0) return IOQ_NOTE_BT_RAISED;
+    return IOQ_NOTE_BT_FLOOR;
 }
 
-NIO_API int32_t nio_shared_period(int32_t asked, int32_t fundamental, int32_t min, int32_t max) {
+IOQ_API int32_t ioq_shared_period(int32_t asked, int32_t fundamental, int32_t min, int32_t max) {
     if (fundamental <= 0) return min;
     int32_t p = min;
     while (p < asked && p + fundamental <= max) p += fundamental;
     return p;
 }
 
-NIO_API int32_t nio_bus_from_text(const char* text) {
+IOQ_API int32_t ioq_bus_from_text(const char* text) {
     char s[2048];
     size_t n = 0;
     s[n++] = '|';
@@ -70,16 +70,16 @@ NIO_API int32_t nio_bus_from_text(const char* text) {
     s[n] = 0;
     static const char* bt[] = {"BTHENUM", "BTHHFENUM", "BTHLE", "BLUETOOTH", "BLUEALSA"};
     for (size_t k = 0; k < sizeof(bt) / sizeof(bt[0]); k++)
-        if (strstr(s, bt[k])) return NIO_BUS_BLUETOOTH;
-    if (strstr(s, "|USB|") || strstr(s, "|USB\\") || strstr(s, "\\USB#")) return NIO_BUS_USB;
-    if (strstr(s, "HDAUDIO") || strstr(s, "INTELAUDIO")) return NIO_BUS_BUILTIN;
-    return NIO_BUS_UNKNOWN;
+        if (strstr(s, bt[k])) return IOQ_BUS_BLUETOOTH;
+    if (strstr(s, "|USB|") || strstr(s, "|USB\\") || strstr(s, "\\USB#")) return IOQ_BUS_USB;
+    if (strstr(s, "HDAUDIO") || strstr(s, "INTELAUDIO")) return IOQ_BUS_BUILTIN;
+    return IOQ_BUS_UNKNOWN;
 }
 
-NIO_API int32_t nio_exclusive_period(int32_t asked, int32_t period_min, int32_t period_default, int32_t bus, int32_t learned) {
-    nio_policy p;
+IOQ_API int32_t ioq_exclusive_period(int32_t asked, int32_t period_min, int32_t period_default, int32_t bus, int32_t learned) {
+    ioq_policy p;
     memset(&p, 0, sizeof(p));
     p.bus = bus;
-    p.learned = bus == NIO_BUS_BLUETOOTH ? learned : 0;
-    return nio_policy_frames(&p, asked, period_min, period_default);
+    p.learned = bus == IOQ_BUS_BLUETOOTH ? learned : 0;
+    return ioq_policy_frames(&p, asked, period_min, period_default);
 }

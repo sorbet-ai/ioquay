@@ -1,6 +1,4 @@
-# native-io
-
-(A working name: the library's name is pending.)
+# ioquay
 
 One native audio and MIDI library for desktop apps, with a C ABI for Dart FFI and C++ alike:
 
@@ -17,14 +15,14 @@ One native audio and MIDI library for desktop apps, with a C ABI for Dart FFI an
 - glitch accounting in one place: late wake-ups, slow callbacks, stalls, failures, the burst timing
   of the callbacks, one event log; a stream reopened on a storm of glitches; a stream whose device
   fails keeps running without it on request;
-- MIDI in (`include/nio_midi.h`): WinMM and Windows MIDI Services (UMP), CoreMIDI (MIDI 1.0 bytes
+- MIDI in (`include/ioquay_midi.h`): WinMM and Windows MIDI Services (UMP), CoreMIDI (MIDI 1.0 bytes
   and MIDI 2.0 UMP), the ALSA sequencer; stable ids and slots, hot-plug by refresh; two sinks on the
   driver's thread: MIDI 1.0 as USB-MIDI packets, and UMP (MIDI 2.0 untouched, MIDI 1.0 as type 2
   when no MIDI 1.0 sink is set); injection of virtual inputs for tests; a monitor ring;
 - real-time scheduling: MMCSS "Pro Audio" at critical priority, a 1 ms timer while a stream is open,
   no power throttling (Windows); Core Audio's real-time IO thread.
 
-`include/nio.h` is the API, `include/nio_util.h` the lock-free pieces (ring, burst timing, event
+`include/ioquay.h` is the API, `include/ioquay_util.h` the lock-free pieces (ring, burst timing, event
 queue, clock) for an app's own real-time code.
 
 ## Build and test
@@ -33,20 +31,20 @@ queue, clock) for an app's own real-time code.
     cmake -S . -B build
     cmake --build build --config Release
     ctest --test-dir build -C Release        # the self-test: null and fake backends only
-    build/Release/nio_check --list           # this computer's devices (nothing is opened)
+    build/Release/ioquay_check --list           # this computer's devices (nothing is opened)
 
 Linux needs `libasound2-dev` (audio loads ALSA at run time; MIDI links the sequencer). Windows
 fetches Microsoft's Windows MIDI Services SDK package (pinned by its hash) at configure time for
-MIDI 2.0; its DLL and .pri (`NIO_MIDI2_FILES`) go next to the app's exe.
+MIDI 2.0; its DLL and .pri (`IOQ_MIDI2_FILES`) go next to the app's exe.
 
 ## Tests never open a real device
 
 The self-test runs on null devices (miniaudio's null backend: silent, with real timing) and on fake
-endpoints: a null device on a chosen bus that wakes on a grid (`nio_stream_config.fake`,
+endpoints: a null device on a chosen bus that wakes on a grid (`ioq_stream_config.fake`,
 `fake_bus`, `fake_wake_us`), so a Bluetooth radio's late wake-ups and the policy's steps are the
 same on any machine. Any stream can be a null device on either backend (`null_device`), and a
 stream can be opened paused and started once the app has set up what its callback needs
-(`paused`, `nio_stream_start`).
+(`paused`, `ioq_stream_start`).
 
 ## License
 
