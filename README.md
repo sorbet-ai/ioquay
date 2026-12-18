@@ -33,6 +33,8 @@ queue, clock) for an app's own real-time code.
     ctest --test-dir build -C Release        # the self-test: null and fake backends only
     build/Release/ioquay_check --list           # this computer's devices (nothing is opened)
 
+Before pushing, run `ci/local.sh`: CI's jobs on this commit, here (Windows, a Mac over ssh, Linux in Docker).
+
 Linux needs `libasound2-dev` (audio loads ALSA at run time; MIDI links the sequencer). Windows
 fetches Microsoft's Windows MIDI Services SDK package (pinned by its hash) at configure time for
 MIDI 2.0; its DLL and .pri (`IOQ_MIDI2_FILES`) go next to the app's exe.

@@ -1,8 +1,18 @@
+# Builds ioquay and runs its self-test (null and fake backends: no real device is opened) on
+# Windows, macOS and Linux. The job's steps are one script, ci/build.sh: this file sets up the
+# machine and calls it, and ci/local.sh runs the same script on a PC before a push (Windows here,
+# macOS on a Mac over ssh, Linux in Docker: ci/linux.Dockerfile, this ubuntu runner's twin).
+#
+# The runner images are pinned (not -latest) so the local machines can match them: windows-2022
+# is Visual Studio 2022 17.14 (MSVC 14.44) and CMake 3.31, as on the development PC; ubuntu-26.04
+# GCC 15 and CMake 4.5 (ci/linux.Dockerfile); macos-26 AppleClang 21 and CMake 4.5.
 name: CI
 on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -11,19 +21,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-2022, macos-26, ubuntu-26.04]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Linux packages
+      - name: Linux packages (ci/linux-setup.sh)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev ninja-build
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - name: Build
-        run: cmake --build build --config Release
-      # the null and fake backends only: no real device is ever opened
-      - name: Self-test
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ci/linux-setup.sh
+      - name: configure, build, self-test (ci/build.sh)
+        run: ci/build.sh
