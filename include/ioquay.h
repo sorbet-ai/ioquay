@@ -53,6 +53,10 @@ extern "C" {
 #define IOQ_ERR_BAD_ARG -10
 #define IOQ_ERR_NOT_INITIALISED -11 /* before ioq_init (or after ioq_shutdown) */
 
+/* limits */
+#define IOQ_MAX_DEVICES 64 /* inputs, and outputs, an enumeration lists (more are left out) */
+#define IOQ_MAX_STREAMS 16 /* streams open at once */
+
 /* how a device is connected (ioq_device.bus) */
 #define IOQ_BUS_UNKNOWN 0
 #define IOQ_BUS_USB 1
@@ -170,8 +174,9 @@ typedef struct ioq_callbacks {
 typedef struct ioq_stream ioq_stream;
 
 /* Opens and starts a stream (on the service thread; returns when it runs or failed). NULL only for
- * a bad argument or no context; a stream whose device failed is returned in state FAILED (see
- * ioq_stream_status), and with keep_running its callback runs anyway. */
+ * a bad argument, no context, IOQ_MAX_STREAMS open already, or no memory; a stream whose device
+ * failed is returned in state FAILED (see ioq_stream_status), and with keep_running its callback
+ * runs anyway. */
 IOQ_API ioq_stream* ioq_stream_open(const ioq_stream_config* c, const ioq_callbacks* cb);
 /* Stops and closes it; no callback runs after this returns. */
 IOQ_API void ioq_stream_close(ioq_stream* s);

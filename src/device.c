@@ -73,8 +73,6 @@ _Static_assert(sizeof(ioq_callbacks) == 4 * sizeof(void*), "ioq_callbacks: four 
 _Static_assert(sizeof(ioq_midi_device) == 808, "ioq_midi_device: 808 bytes");
 _Static_assert(sizeof(ioq_midi_event) == 16, "ioq_midi_event: 16 bytes");
 
-#define IOQ_MAXDEV 64
-#define IOQ_MAXSTREAMS 16
 #define IOQ_EVLOG 512
 #ifdef IOQ_TESTING
 #define IOQ_SCRATCH 16384
@@ -158,10 +156,10 @@ static struct {
     volatile uint32_t req_pending;
     void *wake, *done;
 
-    ioq_stream* streams[IOQ_MAXSTREAMS];
+    ioq_stream* streams[IOQ_MAX_STREAMS];
     int next_number;
 
-    ioq_device caps[IOQ_MAXDEV], plays[IOQ_MAXDEV];
+    ioq_device caps[IOQ_MAX_DEVICES], plays[IOQ_MAX_DEVICES];
     int ncap, nplay;
     uint32_t devices_gen;
 
@@ -612,7 +610,7 @@ static void fake_endpoint(const ioq_stream* s, ioq_device* d) {
 
 static void do_enumerate(void* arg) {
     (void)arg;
-    static ioq_device caps[IOQ_MAXDEV], plays[IOQ_MAXDEV];
+    static ioq_device caps[IOQ_MAX_DEVICES], plays[IOQ_MAX_DEVICES];
     int nc = 0, np = 0;
     ma_device_info *pp = NULL, *pc = NULL;
     ma_uint32 cp = 0, cc = 0;
@@ -623,7 +621,7 @@ static void do_enumerate(void* arg) {
             const ma_uint32 n = capture ? cc : cp;
             for (ma_uint32 i = 0; i < n; i++) {
                 ioq_device* d = capture ? &caps[nc] : &plays[np];
-                if ((capture ? nc : np) >= IOQ_MAXDEV) break;
+                if ((capture ? nc : np) >= IOQ_MAX_DEVICES) break;
                 memset(d, 0, sizeof(*d));
                 ioq_p_copy(d->name, list[i].name, sizeof(d->name));
                 id_text(&list[i].id, list[i].name, d->id);
@@ -721,7 +719,7 @@ static void device_latency(ma_device* d, int capture, int32_t* period, int32_t* 
 static void timer_follow(void) {
     if (G.backend != IOQ_BACKEND_SYSTEM) return;
     int any = 0;
-    for (int i = 0; i < IOQ_MAXSTREAMS; i++)
+    for (int i = 0; i < IOQ_MAX_STREAMS; i++)
         if (G.streams[i] && G.streams[i]->dev_open && !G.streams[i]->on_null) any = 1;
     ioq_st(&G.timer_1ms, (uint32_t)ioq_p_timer_1ms(any));
 }
@@ -1097,7 +1095,7 @@ typedef struct {
 static void do_open(void* arg) {
     open_req* q = (open_req*)arg;
     int slot = -1;
-    for (int i = 0; i < IOQ_MAXSTREAMS && slot < 0; i++)
+    for (int i = 0; i < IOQ_MAX_STREAMS && slot < 0; i++)
         if (!G.streams[i]) slot = i;
     if (slot < 0) return;
     ioq_stream* s = (ioq_stream*)calloc(1, sizeof(ioq_stream));
@@ -1125,7 +1123,7 @@ static void do_close(void* arg) {
     ioq_stream* s = (ioq_stream*)arg;
     close_device(s);
     ma_mutex_lock(&G.lock);
-    for (int i = 0; i < IOQ_MAXSTREAMS; i++)
+    for (int i = 0; i < IOQ_MAX_STREAMS; i++)
         if (G.streams[i] == s) G.streams[i] = NULL;
     G.ev_lost += ioq_ld(&s->evq.lost); /* (ioq_events_lost never goes down) */
     ma_mutex_unlock(&G.lock);
@@ -1231,7 +1229,7 @@ static void follow_defaults(void) {
         const uint32_t g = ioq_ld(&G.watch_gens[k]);
         if (g == G.followed[k]) continue;
         G.followed[k] = g;
-        for (int i = 0; i < IOQ_MAXSTREAMS; i++)
+        for (int i = 0; i < IOQ_MAX_STREAMS; i++)
             if (G.streams[i] && G.streams[i]->cfg.capture == k) follow_default(G.streams[i]);
     }
 }
@@ -1273,11 +1271,11 @@ static void service_main(void* arg) {
             ioq_p_signal_set(G.done);
         }
         follow_defaults();
-        for (int i = 0; i < IOQ_MAXSTREAMS; i++)
+        for (int i = 0; i < IOQ_MAX_STREAMS; i++)
             if (G.streams[i]) service_stream(G.streams[i]);
         ioq_p_signal_wait(G.wake, 5); /* (the streams' upkeep every 5 ms, a request at once) */
     }
-    for (int i = 0; i < IOQ_MAXSTREAMS; i++)
+    for (int i = 0; i < IOQ_MAX_STREAMS; i++)
         if (G.streams[i]) do_close(G.streams[i]);
     if (G.watch) ioq_p_default_watch_stop(G.watch);
     G.watch = NULL;
@@ -1308,7 +1306,7 @@ IOQ_API int32_t ioq_sizeof(int32_t which) {
 static struct {
     uint32_t ev_seq, ev_lost, devices_gen;
     int next_number;
-    ioq_device caps[IOQ_MAXDEV], plays[IOQ_MAXDEV];
+    ioq_device caps[IOQ_MAX_DEVICES], plays[IOQ_MAX_DEVICES];
     int ncap, nplay;
     int32_t backend; /* (the list is that backend's) */
 } G_kept;
@@ -1519,7 +1517,7 @@ IOQ_API uint32_t ioq_events_lost(void) {
     if (!G.inited) return 0;
     uint32_t n = 0;
     ma_mutex_lock(&G.lock);
-    for (int i = 0; i < IOQ_MAXSTREAMS; i++)
+    for (int i = 0; i < IOQ_MAX_STREAMS; i++)
         if (G.streams[i]) n += ioq_ld(&G.streams[i]->evq.lost);
     n += G.ev_lost;
     ma_mutex_unlock(&G.lock);
