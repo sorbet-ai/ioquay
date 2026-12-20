@@ -805,10 +805,16 @@ static ma_result open_fake(ioq_stream* s, opening* o) {
 }
 #endif
 
+/* a null device of the null backend's for the stream, at a period and rate (0: 256 frames, 48 kHz):
+ * the null_device config's, and keep_running's without its device */
+static ma_result init_null(ioq_stream* s, int period, int rate) {
+    return init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, period > 0 ? period : 256, rate);
+}
+
 static ma_result open_null_device(ioq_stream* s, opening* o) {
     copy_str(o->id, "null", sizeof(o->id));
     copy_str(o->name, "no audio device", sizeof(o->name));
-    return init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, s->cfg.period > 0 ? s->cfg.period : 256, s->cfg.rate);
+    return init_null(s, s->cfg.period, s->cfg.rate);
 }
 
 /* a device of the system (of the null backend's, under IOQ_BACKEND_NULL): exclusive when asked and
@@ -1029,19 +1035,31 @@ static void close_device(ioq_stream* s) {
 }
 
 /* without a device: the null backend's device runs the callback in real time (keep_running), at
- * the rate and period the stream had; started unless the stream waits for ioq_stream_start */
+ * the rate and period the stream had (none opened yet: the ones asked); the status keeps the
+ * failure and says the timing; started unless the stream waits for ioq_stream_start */
 static void open_null(ioq_stream* s) {
     if (!G.ctx_null_ok) return;
-    const int period = s->period > 0 ? s->period : 256;
-    if (init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, period, s->rate > 0 ? s->rate : 48000) != MA_SUCCESS) return;
+    if (init_null(s, s->period > 0 ? s->period : s->cfg.period, s->rate > 0 ? s->rate : s->cfg.rate) != MA_SUCCESS) return;
     s->dev_open = 1;
     s->on_null = 1;
     s->exclusive = 0;
     s->rate = (int)s->dev.sampleRate;
+    s->channels = (int)(s->cfg.capture ? s->dev.capture.channels : s->dev.playback.channels);
+    int32_t period = 0, buffer = 0, lat = 0, lat_us = 0;
+    device_latency(&s->dev, s->cfg.capture, &period, &buffer, &lat, &lat_us);
     s->period = period;
     begin_session(s);
     ma_mutex_lock(&G.lock);
-    s->st.session = s->session;
+    ioq_stream_status* st = &s->st;
+    st->rate = s->rate;
+    st->channels = s->channels;
+    st->bits = -32;
+    st->exclusive = 0;
+    st->period = period;
+    st->buffer = buffer;
+    st->stream_latency = st->stream_latency_us = 0;
+    st->clock = 0;
+    st->session = s->session;
     ma_mutex_unlock(&G.lock);
     if (s->cfg.paused) return;
     if (start_device(s) != MA_SUCCESS) s->on_null = 0;

@@ -333,6 +333,16 @@ static void test_null_session(void) {
     ioq_stream_status_get(s, &st);
     check(st.state == IOQ_STREAM_FAILED && p->fn_calls > 3 && (p->flags & IOQ_BLOCK_NO_DEVICE), "null: keep_running runs the callback without it");
     ioq_stream_close(s);
+    c.rate = 44100;
+    c.period = 128;
+    s = ioq_stream_open(&c, &cb);
+    ioq_sleep_ms(50);
+    ioq_stream_status_get(s, &st);
+    check(st.state == IOQ_STREAM_FAILED && st.rate == 44100 && st.period == 128 && st.buffer >= 128 && st.channels == 2,
+          "null: keep_running without a device ever opened: the rate and period asked, in the status");
+    ioq_stream_close(s);
+    c.rate = 0;
+    c.period = 256;
 
     /* a device that fails just after a glitch storm asked for a reopen: reopened once (the failure's
        reopen ends the storm's request), not twice */
