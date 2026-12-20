@@ -458,11 +458,11 @@ int ioq_p_bus(const void* native_id, const char* name, int capture, int32_t* vid
     return bus;
 }
 
-/* the default output's changes: an IMMNotificationClient in C */
+/* the defaults' changes, the devices that come and go: an IMMNotificationClient in C */
 typedef struct {
     IMMNotificationClientVtbl* vt;
     volatile LONG ref;
-    volatile uint32_t* flag;
+    volatile uint32_t* gens;
     IMMDeviceEnumerator* en;
 } ioq_watch;
 
@@ -481,20 +481,21 @@ static ULONG STDMETHODCALLTYPE w_release(IMMNotificationClient* t) {
     if (r == 0) free(t);
     return (ULONG)r;
 }
+/* (the console role's: miniaudio's default, and the one a stream on "" follows) */
 static HRESULT STDMETHODCALLTYPE w_default(IMMNotificationClient* t, EDataFlow flow, ERole role, LPCWSTR id) {
     (void)id;
-    if (flow == eRender && role == eConsole) ioq_st(((ioq_watch*)t)->flag, 1);
+    if (role == eConsole && (flow == eRender || flow == eCapture)) ioq_inc(((ioq_watch*)t)->gens + (flow == eRender ? 0 : 1));
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE w_state(IMMNotificationClient* t, LPCWSTR id, DWORD s) {
     (void)id;
     (void)s;
-    ioq_st(((ioq_watch*)t)->flag + 1, 1);
+    ioq_inc(((ioq_watch*)t)->gens + 2);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE w_added(IMMNotificationClient* t, LPCWSTR id) {
     (void)id;
-    ioq_st(((ioq_watch*)t)->flag + 1, 1);
+    ioq_inc(((ioq_watch*)t)->gens + 2);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE w_prop(IMMNotificationClient* t, LPCWSTR id, const PROPERTYKEY k) {
@@ -505,12 +506,12 @@ static HRESULT STDMETHODCALLTYPE w_prop(IMMNotificationClient* t, LPCWSTR id, co
 }
 static IMMNotificationClientVtbl w_vtbl = {w_qi, w_addref, w_release, w_state, w_added, w_added, w_default, w_prop};
 
-void* ioq_p_default_watch_start(volatile uint32_t* flag) {
+void* ioq_p_default_watch_start(volatile uint32_t* gens) {
     ioq_watch* w = (ioq_watch*)calloc(1, sizeof(ioq_watch));
     if (!w) return NULL;
     w->vt = &w_vtbl;
     w->ref = 1;
-    w->flag = flag;
+    w->gens = gens;
     if (FAILED(CoCreateInstance(&ioq_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &ioq_IID_IMMDeviceEnumerator, (void**)&w->en)) ||
         FAILED(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(w->en, (IMMNotificationClient*)w))) {
         if (w->en) IMMDeviceEnumerator_Release(w->en);
@@ -826,27 +827,32 @@ int ioq_p_ca_latency(uint32_t device_object_id, int input, int32_t* buffer_frame
     return 1;
 }
 
-static OSStatus default_changed(AudioObjectID obj, UInt32 n, const AudioObjectPropertyAddress* a, void* user) {
+static OSStatus watch_changed(AudioObjectID obj, UInt32 n, const AudioObjectPropertyAddress* a, void* user) {
     (void)obj;
     (void)n;
     (void)a;
-    ioq_st((volatile uint32_t*)user, 1);
+    ioq_inc((volatile uint32_t*)user);
     return noErr;
 }
 
-static const AudioObjectPropertyAddress kDefaultOut = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, 0};
-static const AudioObjectPropertyAddress kDevices = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, 0};
-
-void* ioq_p_default_watch_start(volatile uint32_t* flags) {
-    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &kDefaultOut, default_changed, (void*)flags) != noErr) return NULL;
-    AudioObjectAddPropertyListener(kAudioObjectSystemObject, &kDevices, default_changed, (void*)(flags + 1));
-    return (void*)flags;
-}
+/* gens[0], gens[1], gens[2] */
+static const AudioObjectPropertyAddress kWatched[3] = {{kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, 0},
+                                                       {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, 0},
+                                                       {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, 0}};
 
 void ioq_p_default_watch_stop(void* w) {
     if (!w) return;
-    AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kDefaultOut, default_changed, w);
-    AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kDevices, default_changed, (void*)((volatile uint32_t*)w + 1));
+    for (int i = 0; i < 3; i++) AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kWatched[i], watch_changed, (void*)((volatile uint32_t*)w + i));
+}
+
+void* ioq_p_default_watch_start(volatile uint32_t* gens) {
+    for (int i = 0; i < 3; i++) {
+        if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &kWatched[i], watch_changed, (void*)(gens + i)) != noErr) {
+            for (int k = 0; k < i; k++) AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kWatched[k], watch_changed, (void*)(gens + k));
+            return NULL;
+        }
+    }
+    return (void*)gens;
 }
 
 /* AVCaptureDevice through the Objective-C runtime (this library is C). */
@@ -923,8 +929,8 @@ int ioq_p_bus(const void* native_id, const char* name, int capture, int32_t* vid
     return IOQ_BUS_UNKNOWN;
 }
 
-void* ioq_p_default_watch_start(volatile uint32_t* flags) {
-    (void)flags;
+void* ioq_p_default_watch_start(volatile uint32_t* gens) {
+    (void)gens;
     return NULL;
 }
 void ioq_p_default_watch_stop(void* w) { (void)w; }

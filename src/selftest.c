@@ -440,6 +440,36 @@ static void test_fake_session(void) {
     check(st.recoveries >= 1, "fake: a storm of them opens the stream again");
     ioq_stream_close(s);
 
+    /* a stream on "": the default moves to another device, the stream follows it (opened again on
+       it); the same default again changes nothing */
+    c = out_config(256, 0);
+    memset(&t, 0, sizeof(t));
+    t.fake = 1;
+    t.bus = IOQ_BUS_USB;
+    s = ioq_test_stream_open(&c, &cb, &t);
+    ioq_sleep_ms(50);
+    ioq_stream_status_get(s, &st);
+    const int on_first = st.state == IOQ_STREAM_RUNNING && strcmp(st.device_id, "fake-endpoint") == 0;
+    const int32_t session0 = st.session;
+    ioq_test_default_output("fake-second");
+    ioq_sleep_ms(100);
+    ioq_stream_status_get(s, &st);
+    const int32_t session1 = st.session;
+    int followed = 0;
+    {
+        const int n = ioq_events(0, ev, 512);
+        for (int i = 0; i < n; i++)
+            if (ev[i].stream == ioq_stream_number(s) && ev[i].type == IOQ_EV_REOPEN && ev[i].a == 4) followed++;
+    }
+    check(on_first && st.state == IOQ_STREAM_RUNNING && strcmp(st.device_id, "fake-second") == 0 && session1 == session0 + 1 && followed == 1,
+          "default: a stream on \"\" follows the default to another device (opened again on it, IOQ_EV_REOPEN a 4)");
+    ioq_test_default_output("fake-second");
+    ioq_sleep_ms(100);
+    ioq_stream_status_get(s, &st);
+    check(st.session == session1 && strcmp(st.device_id, "fake-second") == 0, "default: the same default again: nothing reopens");
+    ioq_stream_close(s);
+    ioq_test_default_output("fake-endpoint");
+
     /* a null device under any backend: no device, real timing, the test volume */
     c = out_config(256, 0);
     c.null_device = 1;

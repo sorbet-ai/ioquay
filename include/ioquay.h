@@ -104,7 +104,8 @@ IOQ_API int32_t ioq_devices_changed(void);
 
 typedef struct ioq_stream_config {
     int32_t capture;          /* 1 an input, 0 an output */
-    char device[256];         /* a device's id or exact name; "" the system default (followed when it changes) */
+    char device[256];         /* a device's id or exact name; "" the system's default: when that changes to
+                                 another device, the stream is opened again on it (IOQ_EV_REOPEN a 4) */
     int32_t period;           /* frames: exclusive, the device buffer asked (0: the device's smallest);
                                  shared, the period asked (the system may round it) */
     int32_t exclusive;        /* 1: exclusive mode asked (Windows); the policy may refuse it: excl_result says why */
@@ -233,7 +234,9 @@ IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out); /*
 #define IOQ_EV_SLOW 2     /* a callback took more than 7/8 of the period. a: its us, b: period us */
 #define IOQ_EV_STALL 3    /* no wake-up for 200 ms */
 #define IOQ_EV_FAILED 4   /* the device failed or went away. a: ma_result */
-#define IOQ_EV_REOPEN 5   /* opened again by itself. a: 1 a glitch storm, 2 the policy, 3 the device came back */
+#define IOQ_EV_REOPEN 5   /* opened again by itself. a: 1 a glitch storm, 2 the policy, 3 at once after its device
+                             failed (keep_running), 4 the system's default moved (a stream on ""); b: the
+                             policy's learned frames */
 #define IOQ_EV_OPEN 6     /* a: buffer frames, b: 1 exclusive, c: rate */
 #define IOQ_EV_RT 7       /* a: IOQ_RT_* of the device thread */
 #define IOQ_EV_POLICY 8   /* the Bluetooth policy stepped. a: new frames (-1: shared), b: the frames that glitched */

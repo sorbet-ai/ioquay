@@ -43,6 +43,10 @@ IOQ_API ioq_stream* ioq_test_stream_open(const ioq_stream_config* c, const ioq_c
 /* A null or fake output's test system volume, as ioq_test_stream.volume_on and .volume (on the
  * service thread, then ramped over the next buffer). */
 IOQ_API void ioq_test_stream_volume(ioq_stream* s, int32_t on, float volume);
+/* The system's default output as fake endpoints see it: a fake output opened on "" is this id
+ * ("fake-endpoint" at ioq_init), and a call is the default changing to it, as the system's watch
+ * reports it: a stream on "" follows it (on the service thread; returns once it is set). */
+IOQ_API void ioq_test_default_output(const char* id);
 
 /* Null devices (IOQ_BACKEND_NULL): every every_n-th buffer of an input (and, with output 1, of an
  * output) comes late_us late (rounded to milliseconds): the device thread sleeps before the

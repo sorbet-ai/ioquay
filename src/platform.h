@@ -78,9 +78,10 @@ void ioq_p_endpoint_volume_close(void* h);
 /* the gain a shared stream gets from the mixer at this endpoint setting */
 float ioq_p_endpoint_gain(float level_db, float scalar, int muted, int hw_volume, int hw_mute);
 
-/* The system's outputs: a watch (Windows IMMNotificationClient, Core Audio's property listeners)
- * that sets flags[0] to 1 when the default output changes, flags[1] when a device comes or goes. */
-void* ioq_p_default_watch_start(volatile uint32_t* flags);
+/* The system's devices: a watch (Windows IMMNotificationClient, Core Audio's property listeners)
+ * that counts in gens[0] the default output's changes, in gens[1] the default input's, in gens[2]
+ * the devices that came or went (Linux: none). */
+void* ioq_p_default_watch_start(volatile uint32_t* gens);
 void ioq_p_default_watch_stop(void* w);
 
 /* macOS: AVAuthorizationStatus for audio (0..3), -1 elsewhere; the prompt */

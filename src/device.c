@@ -71,6 +71,7 @@ static void play_time_hook(struct ma_device* d, uint32_t frames, uint64_t t);
 #define RE_STORM 1
 #define RE_POLICY 2
 #define RE_BACK 3
+#define RE_DEFAULT 4
 
 struct ioq_stream {
     int number;
@@ -156,13 +157,19 @@ static struct {
     uint32_t ev_seq, ev_lost;
     int64_t ev_last_t;
 
-    volatile uint32_t watch_flags[2]; /* the default output changed; a device came or went */
+    /* the system's changes (platform.h's watch): the default output's, the default input's, the
+       devices'; what the service thread followed, what the app was told (ioq_default_changed,
+       ioq_devices_changed) */
+    volatile uint32_t watch_gens[3];
+    uint32_t followed[2];
+    volatile uint32_t told_default, told_devices;
     void* watch;
     int32_t rt_service, timer_1ms, power_off;
 
 #ifdef IOQ_TESTING
     volatile uint32_t late_us, late_every, late_out; /* ioq_test_late_buffers */
     volatile uint32_t tin_hz_bits, tin_amp_bits;     /* ioq_test_input */
+    char test_default[256];                          /* the fake default output (service thread) */
 #endif
 } G;
 
@@ -582,7 +589,7 @@ static void fake_endpoint(const ioq_stream* s, ioq_device* d) {
     const ioq_stream_config* c = &s->cfg;
     memset(d, 0, sizeof(*d));
     const int rate = c->rate > 0 ? c->rate : 48000;
-    copy_str(d->id, c->device[0] ? c->device : IOQ_FAKE_ID, sizeof(d->id));
+    copy_str(d->id, c->device[0] ? c->device : G.test_default, sizeof(d->id));
     copy_str(d->name, d->id, sizeof(d->name));
     d->is_default = 1;
     d->bus = s->test.bus;
@@ -633,30 +640,34 @@ static void do_enumerate(void* arg) {
     ma_mutex_unlock(&G.lock);
 }
 
-/* the device a stream asks for: by id, else by exact name; "" the system's default (*named 0: it is
- * opened as the default, followed when it changes; its entry is for the policy, zeroed when none is
- * listed). 0 when there is none. */
-static int find_device(int capture, const char* want, ma_device_id* id, ma_device_info* info, int* named) {
+/* the device a stream asks for: by id, else by exact name; "" the system's default now. 1 with its
+ * entry (*listed 1); "" when no default is listed: 1 with *listed 0 (miniaudio's own default). 0 when
+ * there is none. The default is resolved here, once per open: the stream opens that device by its
+ * id (miniaudio never follows a default itself) and the service thread follows the default
+ * (follow_default). */
+static int find_device(int capture, const char* want, ma_device_id* id, ma_device_info* info, int* listed) {
     memset(id, 0, sizeof(*id));
     memset(info, 0, sizeof(*info));
-    *named = want[0] != 0;
+    *listed = 0;
+    const int named = want[0] != 0;
     ma_device_info *pp = NULL, *pc = NULL;
     ma_uint32 np = 0, nc = 0;
-    if (ma_context_get_devices(&G.ctx, &pp, &np, &pc, &nc) != MA_SUCCESS) return !*named;
+    if (ma_context_get_devices(&G.ctx, &pp, &np, &pc, &nc) != MA_SUCCESS) return !named;
     const ma_device_info* list = capture ? pc : pp;
     const ma_uint32 n = capture ? nc : np;
     for (int pass = 0; pass < 2; pass++)
         for (ma_uint32 i = 0; i < n; i++) {
             char idt[256];
             id_text(&list[i].id, list[i].name, idt);
-            const int match = !*named ? pass == 0 && list[i].isDefault : strcmp(pass == 0 ? idt : list[i].name, want) == 0;
+            const int match = !named ? pass == 0 && list[i].isDefault : strcmp(pass == 0 ? idt : list[i].name, want) == 0;
             if (match) {
                 *id = list[i].id;
                 *info = list[i];
+                *listed = 1;
                 return 1;
             }
         }
-    return !*named;
+    return !named;
 }
 
 /* after init: what the device really took (its buffer per wake-up) and what the system adds */
@@ -731,6 +742,7 @@ static ma_result init_device(ioq_stream* s, ma_context* ctx, const ma_device_id*
     c.notificationCallback = notify_cb;
     c.pUserData = s;
     c.wasapi.usage = ma_wasapi_usage_pro_audio;
+    c.wasapi.noAutoStreamRouting = MA_TRUE; /* (the service thread follows the default: follow_default) */
     c.wasapi.noAutoConvertSRC = MA_TRUE; /* also lets IAudioClient3 low-latency shared mode in */
     c.wasapi.noDefaultQualitySRC = MA_TRUE;
     c.wasapi.sharedPeriodAtLeast = s->cfg.shared_queue > 0 ? MA_TRUE : MA_FALSE;
@@ -805,8 +817,8 @@ static ma_result open_system(ioq_stream* s, opening* o) {
     const int capture = s->cfg.capture;
     ma_device_id id;
     ma_device_info info;
-    int named;
-    if (!find_device(capture, s->cfg.device, &id, &info, &named)) {
+    int listed;
+    if (!find_device(capture, s->cfg.device, &id, &info, &listed)) {
         o->err = IOQ_ERR_NOT_FOUND;
         return MA_DOES_NOT_EXIST;
     }
@@ -819,7 +831,7 @@ static ma_result open_system(ioq_stream* s, opening* o) {
             return MA_ACCESS_DENIED;
         }
     }
-    const ma_device_id* pid = named ? &id : NULL; /* NULL: the default, followed */
+    const ma_device_id* pid = listed ? &id : NULL; /* NULL: no default is listed, miniaudio's own */
     device_periods(capture ? ma_device_type_capture : ma_device_type_playback, pid, &o->dmin, &o->ddef);
     int want_excl = s->cfg.exclusive && G.backend == IOQ_BACKEND_SYSTEM;
 #if !defined(_WIN32)
@@ -1100,7 +1112,8 @@ static void service_stream(ioq_stream* s) {
         glitch_from(s, 1, IOQ_EV_STALL, now * 1000, (int32_t)(now - s->wd_us), 0, 1);
     }
     uint32_t re = ioq_ld(&s->want_reopen);
-    const int lost = ioq_ld(&s->lost_evt) || ma_device_get_state(&s->dev) != ma_device_state_started;
+    /* (nothing but this thread stops a device: stopped is the device's own doing) */
+    const int lost = ioq_ld(&s->lost_evt) || ma_device_get_state(&s->dev) == ma_device_state_stopped;
     if (lost && !s->on_null) {
         ioq_inc(&s->failures);
         log_event(s, IOQ_EV_FAILED, now, 0, IOQ_ERR_LOST, 0);
@@ -1142,6 +1155,48 @@ static void service_stream(ioq_stream* s) {
     }
 }
 
+/* the text id of the device a stream on "" would open now ("": none is listed) */
+static void default_now(const ioq_stream* s, char* out) {
+#ifdef IOQ_TESTING
+    if (s->test.fake) {
+        copy_str(out, G.test_default, 256);
+        return;
+    }
+#endif
+    ma_device_id id;
+    ma_device_info info;
+    int listed = 0;
+    out[0] = 0;
+    if (find_device(s->cfg.capture, "", &id, &info, &listed) && listed) id_text(&id, info.name, out);
+}
+
+/* a stream on "" when the system's default of its kind changed (service thread): opened again on
+ * the new default when it is another device (a keep_running stream without a device tries it too) */
+static void follow_default(ioq_stream* s) {
+    if (s->cfg.device[0] || s->cfg.null_device || !s->dev_open) return;
+    char now[256];
+    default_now(s, now);
+    if (!now[0]) return;
+    ma_mutex_lock(&G.lock);
+    const int same = !s->on_null && strcmp(now, s->st.device_id) == 0;
+    ma_mutex_unlock(&G.lock);
+    if (same) return;
+    close_device(s);
+    open_device(s);
+    if (!s->dev_open && s->cfg.keep_running) open_null(s);
+    log_event(s, IOQ_EV_REOPEN, ioq_clock_us(), RE_DEFAULT, 0, 0);
+}
+
+static void follow_defaults(void) {
+    for (int k = 0; k < 2; k++) {
+        const uint32_t g = ioq_ld(&G.watch_gens[k]);
+        if (g == G.followed[k]) continue;
+        G.followed[k] = g;
+        for (int i = 0; i < IOQ_MAXSTREAMS; i++)
+            if (G.streams[i] && G.streams[i]->cfg.capture == k) follow_default(G.streams[i]);
+    }
+}
+
 static void service_main(void* arg) {
     (void)arg;
     const int com = ioq_p_com_init();
@@ -1168,7 +1223,7 @@ static void service_main(void* arg) {
     }
     ma_backend nb[1] = {ma_backend_null};
     G.ctx_null_ok = ma_context_init(nb, 1, &cc, &G.ctx_null) == MA_SUCCESS;
-    if (G.backend == IOQ_BACKEND_SYSTEM) G.watch = ioq_p_default_watch_start(G.watch_flags);
+    if (G.backend == IOQ_BACKEND_SYSTEM) G.watch = ioq_p_default_watch_start(G.watch_gens);
     do_enumerate(NULL);
     ioq_st(&G.ready, 1);
     ioq_p_signal_set(G.done);
@@ -1178,6 +1233,7 @@ static void service_main(void* arg) {
             G.req_fn(G.req_arg);
             ioq_p_signal_set(G.done);
         }
+        follow_defaults();
         for (int i = 0; i < IOQ_MAXSTREAMS; i++)
             if (G.streams[i]) service_stream(G.streams[i]);
         ioq_p_signal_wait(G.wake, 5); /* (the streams' upkeep every 5 ms, a request at once) */
@@ -1211,6 +1267,9 @@ IOQ_API int32_t ioq_init(int32_t backend) {
     if (G.inited) return IOQ_OK;
     memset(&G, 0, sizeof(G));
     G.backend = backend == IOQ_BACKEND_NULL ? IOQ_BACKEND_NULL : IOQ_BACKEND_SYSTEM;
+#ifdef IOQ_TESTING
+    copy_str(G.test_default, IOQ_FAKE_ID, sizeof(G.test_default));
+#endif
     if (ma_mutex_init(&G.lock) != MA_SUCCESS) return IOQ_ERR_NO_CONTEXT;
     if (ma_mutex_init(&G.call) != MA_SUCCESS) {
         ma_mutex_uninit(&G.lock);
@@ -1277,17 +1336,16 @@ IOQ_API int32_t ioq_device_get(int32_t capture, int32_t i, ioq_device* out) {
     return rc;
 }
 
-IOQ_API int32_t ioq_default_changed(void) {
-    if (!G.inited || !ioq_ld(&G.watch_flags[0])) return 0;
-    ioq_st(&G.watch_flags[0], 0);
+/* 1 when the count moved since what the app was told */
+static int32_t told(volatile uint32_t* gen, volatile uint32_t* seen) {
+    const uint32_t g = ioq_ld(gen);
+    if (!G.inited || g == ioq_ld(seen)) return 0;
+    ioq_st(seen, g);
     return 1;
 }
 
-IOQ_API int32_t ioq_devices_changed(void) {
-    if (!G.inited || !ioq_ld(&G.watch_flags[1])) return 0;
-    ioq_st(&G.watch_flags[1], 0);
-    return 1;
-}
+IOQ_API int32_t ioq_default_changed(void) { return told(&G.watch_gens[0], &G.told_default); }
+IOQ_API int32_t ioq_devices_changed(void) { return told(&G.watch_gens[2], &G.told_devices); }
 
 IOQ_API ioq_stream* ioq_stream_open(const ioq_stream_config* c, const ioq_callbacks* cb) {
     if (!G.inited || !c || !cb || !cb->fn) return NULL;
@@ -1460,6 +1518,16 @@ IOQ_API void ioq_test_late_buffers(int32_t late_us, int32_t every_n, int32_t out
     ioq_st(&G.late_out, output ? 1u : 0u);
     ioq_st(&G.late_every, (uint32_t)(every_n > 0 ? every_n : 0));
     ioq_st(&G.late_us, (uint32_t)(late_us > 0 ? late_us : 0));
+}
+
+static void do_test_default(void* arg) {
+    copy_str(G.test_default, (const char*)arg, sizeof(G.test_default));
+    ioq_inc(&G.watch_gens[0]);
+}
+
+IOQ_API void ioq_test_default_output(const char* id) {
+    if (!G.inited || !id) return;
+    run_on_service(do_test_default, (void*)id);
 }
 
 IOQ_API void ioq_test_input(float hz, float amplitude) {
