@@ -21,11 +21,31 @@ extern "C" {
 /* ---------------------------------------------------------------- atomics (32 bit, pointers) */
 #if defined(_MSC_VER)
 #include <intrin.h>
-static __inline uint32_t ioq_ld(volatile uint32_t* p) { return (uint32_t)_InterlockedOr((volatile long*)p, 0); }
+/* Loads are plain loads with acquire order, never a locked read-modify-write (which would take the
+ * other side's cache line on every load: a ring's indices, read on every audio block). x86 and x64
+ * order every load already: a compiler barrier keeps the order. ARM64: ldar. */
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+static __inline uint32_t ioq_ld(volatile uint32_t* p) { return (uint32_t)__ldar32((volatile unsigned __int32*)p); }
+static __inline void* ioq_ldp(void* volatile* p) { return (void*)__ldar64((volatile unsigned __int64*)p); }
+#else
+static __inline uint32_t ioq_ld(volatile uint32_t* p) {
+    const uint32_t v = (uint32_t)__iso_volatile_load32((volatile __int32*)p);
+    _ReadWriteBarrier();
+    return v;
+}
+static __inline void* ioq_ldp(void* volatile* p) {
+#if defined(_WIN64)
+    void* const v = (void*)__iso_volatile_load64((volatile __int64*)p);
+#else
+    void* const v = (void*)__iso_volatile_load32((volatile __int32*)p);
+#endif
+    _ReadWriteBarrier();
+    return v;
+}
+#endif
 static __inline void ioq_st(volatile uint32_t* p, uint32_t v) { _InterlockedExchange((volatile long*)p, (long)v); }
 static __inline uint32_t ioq_inc(volatile uint32_t* p) { return (uint32_t)_InterlockedIncrement((volatile long*)p); }
 static __inline uint32_t ioq_addu(volatile uint32_t* p, uint32_t v) { return (uint32_t)_InterlockedExchangeAdd((volatile long*)p, (long)v) + v; }
-static __inline void* ioq_ldp(void* volatile* p) { return _InterlockedCompareExchangePointer(p, 0, 0); }
 static __inline void ioq_stp(void* volatile* p, void* v) { _InterlockedExchangePointer(p, v); }
 static __inline void ioq_fence(void) {
     volatile long x = 0;
