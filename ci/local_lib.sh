@@ -110,7 +110,9 @@ ci_sync() {
   set --
   # shellcheck disable=SC2154 # set by ci/local.sh
   for k in $keep; do set -- "$@" -e "$k"; done
-  git -C "$c" clean -ffdxq "$@"
+  # (Git Bash would make an argument /build a Windows path, C:/Program Files/Git/build: no
+  # conversion, or git clean removes the caches)
+  MSYS_NO_PATHCONV=1 git -C "$c" clean -ffdxq "$@"
   git -C "$c" submodule --quiet foreach --recursive git clean -ffdxq
 }
 
@@ -165,17 +167,20 @@ ci_job() {
   ci_wants "$j" || return 0
   t0=$(date +%s)
   echo "  $j: started ($logs/$j.log)"
-  # in the background (a subshell) and waited for: set -e stays on in it (a `cmd || rc=$?` would
-  # turn it off)
-  case "$where" in
-  here) ci_here "$j" "$@" ;;
-  windows)
-    [ "$os" = windows ] || { echo "no Windows here: $j not run"; exit 77; }
-    ci_here "$j" "$@"
-    ;;
-  mac) ci_mac "$j" "$@" ;;
-  *) echo "ci_job: no place $where (here, windows, mac)"; exit 2 ;;
-  esac > "$logs/$j.log" 2>&1 &
+  # in a subshell in the background, waited for: set -e stays on in it (a `cmd || rc=$?` would turn
+  # it off); a ( ) subshell, so that its EXIT trap (the slot's lease) runs: an asynchronous `case`
+  # does not run one
+  (
+    case "$where" in
+    here) ci_here "$j" "$@" ;;
+    windows)
+      [ "$os" = windows ] || { echo "no Windows here: $j not run"; exit 77; }
+      ci_here "$j" "$@"
+      ;;
+    mac) ci_mac "$j" "$@" ;;
+    *) echo "ci_job: no place $where (here, windows, mac)"; exit 2 ;;
+    esac
+  ) > "$logs/$j.log" 2>&1 &
   wait $! || rc=$?
   echo "$rc $(($(date +%s) - t0))" > "$logs/$j.status"
   case "$rc" in 0) echo "  $j: passed" ;; 77) echo "  $j: SKIPPED (see its log)" ;; *) echo "  $j: FAILED (exit $rc)" ;; esac
