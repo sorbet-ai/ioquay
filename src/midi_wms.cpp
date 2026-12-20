@@ -96,6 +96,8 @@ struct Conn {
 // never destroyed: its thread runs until the process ends
 Worker& g_worker = *new Worker();
 bool g_on = false;
+// the service's timestamps: QPC ticks at this frequency (ioq_clock_us's clock)
+uint64_t g_freq = 0;
 // what the service said (ioq_wms_status): set on the worker, read on any thread
 std::mutex g_why_m;
 std::string g_why = "not started";
@@ -153,6 +155,7 @@ extern "C" int ioq_wms_init(void) {
     g_worker.run([] {
         try {
             g_session = MidiSession::Create(winrt::to_hstring(ioq_midi_internal_client()));
+            g_freq = MidiClock::TimestampFrequency();
             g_on = g_session != nullptr;
             set_why(g_on ? "" : "Windows MIDI Services did not open a session");
         } catch (hresult_error const& e) {
@@ -263,7 +266,10 @@ extern "C" int ioq_wms_open(const char* id, int slot, uint32_t session) {
             k.token = c.MessageReceived([slot, session](IMidiMessageReceivedEventSource const&, MidiMessageReceivedEventArgs const& args) {
                 uint32_t w[4] = {0, 0, 0, 0};
                 const uint8_t n = args.FillWords(w[0], w[1], w[2], w[3]);
-                if (n > 0 && n <= 4) ioq_midi_deliver_ump(slot, session, w, n, (int64_t)ioq_clock_us());
+                // when the service received it (its QPC timestamp), on ioq_clock_us
+                const uint64_t ts = args.Timestamp();
+                const int64_t t = ts && g_freq ? (int64_t)(ts / g_freq * 1000000u + ts % g_freq * 1000000u / g_freq) : (int64_t)ioq_clock_us();
+                if (n > 0 && n <= 4) ioq_midi_deliver_ump(slot, session, w, n, t);
             });
             if (!c.Open()) {
                 c.MessageReceived(k.token);

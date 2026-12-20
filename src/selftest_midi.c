@@ -357,12 +357,21 @@ static void test_ump_system(void) {
     snprintf(line, sizeof(line), "midi 2.0 through the system: the input opens (%d)", o);
     check(o == IOQ_OK, line);
     static const uint32_t w[] = {0x40D10000, 0x8CCCCCCC, 0x40913E00, 0xB0000000, 0x40813E00, 0x50000000};
+    ioq_midi_event ev[64];
+    while (ioq_midi_events(ev, 64) > 0) {}
+    const int64_t t_send = ioq_clock_us();
     const int32_t sent = ioq_test_ump_send(w, 6);
     int n = 0;
     for (int i = 0; i < 200 && n < 6; i++) {
         ioq_sleep_ms(5);
         n += ioq_test_ump_sink_read(got + n, 64 - n);
     }
+    const int64_t t_got = ioq_clock_us();
+    const int ne = ioq_midi_events(ev, 64);
+    int times_ok = ne == 3;
+    for (int i = 0; i < ne; i++) times_ok = times_ok && ev[i].t_us >= t_send && ev[i].t_us <= t_got;
+    snprintf(line, sizeof(line), "midi 2.0 through the system: the messages' times on ioq_clock_us, between the send and the receipt (%d events)", ne);
+    check(times_ok, line);
     snprintf(line, sizeof(line), "midi 2.0 through the system: sent (%d), %d words arrived untouched", sent, n);
     check(sent == IOQ_OK && n == 6 && memcmp(got, w, sizeof(w)) == 0, line);
     if (n) say("      got %08X %08X %08X %08X %08X %08X\n", got[0], got[1], n > 2 ? got[2] : 0, n > 3 ? got[3] : 0, n > 4 ? got[4] : 0, n > 5 ? got[5] : 0);

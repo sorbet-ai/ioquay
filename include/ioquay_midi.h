@@ -39,8 +39,10 @@
  * IOQ_ERR_MIDI_GONE; when it comes back it is listed again (present 1), closed, still with that
  * error, until the caller opens it again (or closes it, which forgets the error).
  *
- * Times are ioq_clock_us. Every function is safe to call from any thread, except from inside a
- * sink (a sink must not call ioq_midi_*, ioq_midi_current aside: it runs with the delivery lock
+ * Times are ioq_clock_us: when the system received the message where it says (CoreMIDI: the
+ * packet's time stamp; Windows MIDI Services: the message's), else when the driver handed it over
+ * (WinMM: its callback; ALSA: the sequencer thread's read). Every function is safe to call from any
+ * thread, except from inside a sink (a sink must not call ioq_midi_*, ioq_midi_current aside: it runs with the delivery lock
  * held).
  */
 #ifndef IOQ_MIDI_H
