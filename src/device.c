@@ -123,12 +123,14 @@ static struct {
     ma_mutex lock; /* the published lists, statuses, the event log */
     ma_mutex call; /* one caller's request at a time */
     ioq_thread thread;
-    volatile uint32_t quit, ready;
+    volatile uint32_t quit, ready; /* ready: 1 running, 2 the audio system did not start */
 
-    /* a request for the service thread */
+    /* a request for the service thread: wake when there is one (or quit), done when it ran (and
+       once when the thread is ready) */
     void (*req_fn)(void*);
     void* req_arg;
-    volatile uint32_t req_pending, req_done;
+    volatile uint32_t req_pending;
+    void *wake, *done;
 
     ioq_stream* streams[IOQ_MAXSTREAMS];
     int next_number;
@@ -163,9 +165,9 @@ static void run_on_service(void (*fn)(void*), void* arg) {
     ma_mutex_lock(&G.call);
     G.req_fn = fn;
     G.req_arg = arg;
-    ioq_st(&G.req_done, 0);
     ioq_st(&G.req_pending, 1);
-    while (!ioq_ld(&G.req_done)) ioq_sleep_ms(1);
+    ioq_p_signal_set(G.wake);
+    ioq_p_signal_wait(G.done, -1);
     ma_mutex_unlock(&G.call);
 }
 
@@ -1109,6 +1111,7 @@ static void service_main(void* arg) {
     if (ma_context_init(backends, 1, &cc, &G.ctx) != MA_SUCCESS) {
         ioq_p_com_done(com);
         ioq_st(&G.ready, 2);
+        ioq_p_signal_set(G.done);
         return;
     }
     ma_backend nb[1] = {ma_backend_null};
@@ -1116,15 +1119,16 @@ static void service_main(void* arg) {
     if (G.backend == IOQ_BACKEND_SYSTEM) G.watch = ioq_p_default_watch_start(G.watch_flags);
     do_enumerate(NULL);
     ioq_st(&G.ready, 1);
+    ioq_p_signal_set(G.done);
     while (!ioq_ld(&G.quit)) {
         if (ioq_ld(&G.req_pending)) {
             ioq_st(&G.req_pending, 0);
             G.req_fn(G.req_arg);
-            ioq_st(&G.req_done, 1);
+            ioq_p_signal_set(G.done);
         }
         for (int i = 0; i < IOQ_MAXSTREAMS; i++)
             if (G.streams[i]) service_stream(G.streams[i]);
-        ioq_sleep_ms(ioq_ld(&G.req_pending) ? 0 : 5);
+        ioq_p_signal_wait(G.wake, 5); /* (the streams' upkeep every 5 ms, a request at once) */
     }
     for (int i = 0; i < IOQ_MAXSTREAMS; i++)
         if (G.streams[i]) do_close(G.streams[i]);
@@ -1160,11 +1164,14 @@ IOQ_API int32_t ioq_init(int32_t backend) {
         ma_mutex_uninit(&G.lock);
         return IOQ_ERR_NO_CONTEXT;
     }
-    G.thread = ioq_p_thread_start(service_main, NULL);
-    for (int i = 0; G.thread && i < 10000 && ioq_ld(&G.ready) == 0; i++) ioq_sleep_ms(1);
+    G.wake = ioq_p_signal_new();
+    G.done = ioq_p_signal_new();
+    if (G.wake && G.done) G.thread = ioq_p_thread_start(service_main, NULL);
+    if (G.thread) ioq_p_signal_wait(G.done, -1); /* ready, or failed */
     if (!G.thread || ioq_ld(&G.ready) != 1) {
-        ioq_st(&G.quit, 1);
-        ioq_p_thread_join(G.thread);
+        ioq_p_thread_join(G.thread); /* (it has returned) */
+        ioq_p_signal_free(G.wake);
+        ioq_p_signal_free(G.done);
         ma_mutex_uninit(&G.call);
         ma_mutex_uninit(&G.lock);
         memset(&G, 0, sizeof(G));
@@ -1177,7 +1184,10 @@ IOQ_API int32_t ioq_init(int32_t backend) {
 IOQ_API void ioq_shutdown(void) {
     if (!G.inited) return;
     ioq_st(&G.quit, 1);
+    ioq_p_signal_set(G.wake);
     ioq_p_thread_join(G.thread);
+    ioq_p_signal_free(G.wake);
+    ioq_p_signal_free(G.done);
     ma_mutex_uninit(&G.call);
     ma_mutex_uninit(&G.lock);
     G.inited = 0;

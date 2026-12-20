@@ -15,6 +15,13 @@ ioq_thread ioq_p_thread_start(void (*fn)(void*), void* arg); /* NULL on failure 
 void ioq_p_thread_join(ioq_thread t);
 uint32_t ioq_p_thread_id(void);
 
+/* A signal between two threads (auto-reset): wait returns once it is set, clearing it, or after ms
+ * (ms < 0: no limit). new: NULL on failure. */
+void* ioq_p_signal_new(void);
+void ioq_p_signal_set(void* s);
+void ioq_p_signal_wait(void* s, int ms);
+void ioq_p_signal_free(void* s);
+
 /* a device's own timestamp on ioq_clock_us: Windows, a QPC position in 100 ns units; macOS, a host
  * time in mach ticks; ALSA, ns */
 uint64_t ioq_p_device_time_us(uint64_t t);

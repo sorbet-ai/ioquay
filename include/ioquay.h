@@ -127,7 +127,8 @@ typedef struct ioq_stream_config {
     int32_t test_volume_on;
     float test_volume;
     int32_t paused;           /* 1: opened, not started: ioq_stream_start starts it (the app sets up what the
-                                 callback needs from what opened: its rate, its buffer) */
+                                 callback needs from what opened: its rate, its buffer); every reopen
+                                 after that starts it, and keep_running's null device waits for it too */
 } ioq_stream_config;
 
 /* One buffer, given to the callback. */
@@ -175,8 +176,8 @@ IOQ_API ioq_stream* ioq_stream_open(const ioq_stream_config* c, const ioq_callba
 IOQ_API void ioq_stream_close(ioq_stream* s);
 /* Starts a stream opened paused (on the service thread). IOQ_OK, or IOQ_ERR_OPEN (os_result: why). */
 IOQ_API int32_t ioq_stream_start(ioq_stream* s);
-/* Tests: a null or fake output's test system volume, now (as ioq_stream_config.test_volume_on and
- * .test_volume; ramped over the next buffer). */
+/* Tests: a null or fake output's test system volume (as ioq_stream_config.test_volume_on and
+ * .test_volume; on the service thread, then ramped over the next buffer). */
 IOQ_API void ioq_stream_test_volume(ioq_stream* s, int32_t on, float volume);
 /* 1: an output reads where the device plays (dev_pos / dev_us) at every callback, not every 8th. */
 IOQ_API void ioq_stream_measure(ioq_stream* s, int32_t on);
@@ -273,7 +274,8 @@ IOQ_API int32_t ioq_output_sessions_active(const char* device);
 /* The service thread's and the process's real-time setup (Windows): IOQ_RT_* of the service
  * thread; 1 while timeBeginPeriod(1) is held; 1 when the process asked not to be throttled. */
 IOQ_API void ioq_rt_info(int32_t* service_rt, int32_t* timer_1ms, int32_t* power_throttling_off);
-/* CPU time of the calling thread (us, wraps), for measurements of a callback's thread. */
+/* CPU time of the calling thread (us, wraps), for measurements of a callback's thread. Windows
+ * counts it in the scheduler's ticks (15.6 ms): differences over seconds, not over a callback. */
 IOQ_API uint32_t ioq_thread_cpu_us(void);
 
 /* ---------------------------------------------------------------- tests (null devices) */

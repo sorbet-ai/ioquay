@@ -357,6 +357,13 @@ void ioq_p_thread_join(ioq_thread t) {
     CloseHandle((HANDLE)t);
 }
 
+void* ioq_p_signal_new(void) { return CreateEventW(NULL, FALSE, FALSE, NULL); }
+void ioq_p_signal_set(void* s) { SetEvent((HANDLE)s); }
+void ioq_p_signal_wait(void* s, int ms) { WaitForSingleObject((HANDLE)s, ms < 0 ? INFINITE : (DWORD)ms); }
+void ioq_p_signal_free(void* s) {
+    if (s) CloseHandle((HANDLE)s);
+}
+
 /* the USB IDs in a device instance id ("USB\VID_F055&PID_57C0\...", upper case) */
 static void usb_ids(const char* did, int32_t* vid, int32_t* pid) {
     const char* v = strstr(did, "VID_");
@@ -633,6 +640,57 @@ void ioq_p_thread_join(ioq_thread t) {
     if (!t) return;
     pthread_join(*(pthread_t*)t, NULL);
     free(t);
+}
+
+typedef struct {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    int set;
+} ioq_sig;
+
+void* ioq_p_signal_new(void) {
+    ioq_sig* s = (ioq_sig*)calloc(1, sizeof(ioq_sig));
+    if (!s) return NULL;
+    pthread_mutex_init(&s->m, NULL);
+    pthread_cond_init(&s->c, NULL);
+    return s;
+}
+
+void ioq_p_signal_set(void* h) {
+    ioq_sig* s = (ioq_sig*)h;
+    pthread_mutex_lock(&s->m);
+    s->set = 1;
+    pthread_cond_signal(&s->c);
+    pthread_mutex_unlock(&s->m);
+}
+
+void ioq_p_signal_wait(void* h, int ms) {
+    ioq_sig* s = (ioq_sig*)h;
+    pthread_mutex_lock(&s->m);
+    if (ms < 0) {
+        while (!s->set) pthread_cond_wait(&s->c, &s->m);
+    } else {
+        /* (the condition's clock: CLOCK_REALTIME, as macOS has no other) */
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        t.tv_sec += ms / 1000;
+        t.tv_nsec += (long)(ms % 1000) * 1000000L;
+        if (t.tv_nsec >= 1000000000L) {
+            t.tv_sec++;
+            t.tv_nsec -= 1000000000L;
+        }
+        while (!s->set && pthread_cond_timedwait(&s->c, &s->m, &t) == 0) {}
+    }
+    s->set = 0;
+    pthread_mutex_unlock(&s->m);
+}
+
+void ioq_p_signal_free(void* h) {
+    ioq_sig* s = (ioq_sig*)h;
+    if (!s) return;
+    pthread_cond_destroy(&s->c);
+    pthread_mutex_destroy(&s->m);
+    free(s);
 }
 
 uint32_t ioq_p_thread_id(void) { return (uint32_t)(uintptr_t)pthread_self(); }
