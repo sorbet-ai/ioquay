@@ -49,11 +49,6 @@ static int shipped(const char* path) {
     return fails;
 }
 
-static const char* bus_name(int b) {
-    static const char* n[] = {"unknown", "usb", "bluetooth", "builtin", "hdmi", "virtual", "thunderbolt", "pci"};
-    return b >= 0 && b < 8 ? n[b] : "?";
-}
-
 int main(int argc, char** argv) {
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
         static char report[1 << 16];
@@ -77,7 +72,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < ioq_device_count(cap); i++) {
                 ioq_device d;
                 if (ioq_device_get(cap, i, &d) != IOQ_OK) continue;
-                printf("  %s%s  [%s", d.is_default ? "* " : "  ", d.name, bus_name(d.bus));
+                printf("  %s%s  [%s", d.is_default ? "* " : "  ", d.name, ioq_bus_name(d.bus));
                 if (d.usb_vid) printf(" %04x:%04x", d.usb_vid, d.usb_pid);
                 printf("]  periods %d/%d  shared %d Hz, exclusive %d Hz, native %d bit %d Hz %d ch\n    %s\n", d.period_min, d.period_default, d.shared_rate,
                        d.exclusive_rate, d.native_bits, d.native_rate, d.native_channels, d.id);

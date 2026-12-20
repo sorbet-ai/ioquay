@@ -66,6 +66,11 @@ extern "C" {
 #define IOQ_BUS_VIRTUAL 5   /* aggregate, virtual, AirPlay, remote desktop */
 #define IOQ_BUS_THUNDERBOLT 6
 #define IOQ_BUS_PCI 7
+/* A bus's stable key, lowercase ASCII, for an app to keep: "unknown", "usb", "bluetooth", "builtin",
+ * "hdmi", "virtual", "thunderbolt", "pci"; and its text to show: "unknown", "USB", "Bluetooth",
+ * "built-in", "HDMI", "virtual", "Thunderbolt", "PCI". NULL for no such bus. */
+IOQ_API const char* ioq_bus_name(int32_t bus);
+IOQ_API const char* ioq_bus_label(int32_t bus);
 
 /* One device of the last enumeration. Every field 4 bytes wide (no padding). */
 typedef struct ioq_device {

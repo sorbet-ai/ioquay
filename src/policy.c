@@ -62,6 +62,13 @@ IOQ_API int32_t ioq_shared_period(int32_t asked, int32_t fundamental, int32_t mi
     return p;
 }
 
+/* IOQ_BUS_* in order */
+static const char* const bus_names[] = {"unknown", "usb", "bluetooth", "builtin", "hdmi", "virtual", "thunderbolt", "pci"};
+static const char* const bus_labels[] = {"unknown", "USB", "Bluetooth", "built-in", "HDMI", "virtual", "Thunderbolt", "PCI"};
+
+IOQ_API const char* ioq_bus_name(int32_t bus) { return bus >= 0 && bus <= IOQ_BUS_PCI ? bus_names[bus] : NULL; }
+IOQ_API const char* ioq_bus_label(int32_t bus) { return bus >= 0 && bus <= IOQ_BUS_PCI ? bus_labels[bus] : NULL; }
+
 IOQ_API int32_t ioq_bus_from_text(const char* text) {
     char s[2048];
     size_t n = 0;

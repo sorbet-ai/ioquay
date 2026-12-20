@@ -174,6 +174,10 @@ static void test_policy(void) {
           ioq_bus_from_text("bluealsa:DEV=00:11:22:33:44:55") == IOQ_BUS_BLUETOOTH &&
           ioq_bus_from_text("|") == IOQ_BUS_UNKNOWN,
           "bus: Bluetooth (A2DP, hands-free, LE, BlueALSA), USB and built-in told apart by their bus drivers' names");
+    check(strcmp(ioq_bus_name(IOQ_BUS_UNKNOWN), "unknown") == 0 && strcmp(ioq_bus_name(IOQ_BUS_BLUETOOTH), "bluetooth") == 0 &&
+              strcmp(ioq_bus_name(IOQ_BUS_PCI), "pci") == 0 && strcmp(ioq_bus_label(IOQ_BUS_BUILTIN), "built-in") == 0 &&
+              strcmp(ioq_bus_label(IOQ_BUS_USB), "USB") == 0 && !ioq_bus_name(8) && !ioq_bus_label(-1),
+          "bus: its key and its text (ioq_bus_name, ioq_bus_label); none for no such bus");
 }
 
 /* ---------------------------------------------------------------- sessions */
