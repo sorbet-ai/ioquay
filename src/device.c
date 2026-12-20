@@ -25,6 +25,7 @@
  * the #ifdef IOQ_TESTING blocks; the library an app ships has none of them.
  */
 #include "ioquay.h"
+#include "ioquay_midi.h"
 #include "ioquay_util.h"
 #include "packets.h"
 #include "platform.h"
@@ -60,6 +61,17 @@ static void play_time_hook(struct ma_device* d, uint32_t frames, uint64_t t);
 #define MA_PLAYBACK_TIME_HOOK(d, n, t) play_time_hook((struct ma_device*)(d), (uint32_t)(n), (uint64_t)(t))
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+
+/* The structs' layout of IOQ_API_VERSION (and IOQ_MIDI_API_VERSION): a change here is a version
+ * bump (ioq_sizeof gives a binding the same numbers) */
+_Static_assert(sizeof(ioq_device) == 560, "ioq_device: 560 bytes");
+_Static_assert(sizeof(ioq_stream_config) == 308, "ioq_stream_config: 308 bytes");
+_Static_assert(sizeof(ioq_block) == 56, "ioq_block: 56 bytes");
+_Static_assert(sizeof(ioq_stream_status) == 672, "ioq_stream_status: 672 bytes");
+_Static_assert(sizeof(ioq_event) == 40, "ioq_event: 40 bytes");
+_Static_assert(sizeof(ioq_callbacks) == 4 * sizeof(void*), "ioq_callbacks: four pointers");
+_Static_assert(sizeof(ioq_midi_device) == 808, "ioq_midi_device: 808 bytes");
+_Static_assert(sizeof(ioq_midi_event) == 16, "ioq_midi_event: 16 bytes");
 
 #define IOQ_MAXDEV 64
 #define IOQ_MAXSTREAMS 16
@@ -1289,6 +1301,7 @@ IOQ_API int32_t ioq_sizeof(int32_t which) {
         case 2: return (int32_t)sizeof(ioq_block);
         case 3: return (int32_t)sizeof(ioq_stream_status);
         case 4: return (int32_t)sizeof(ioq_event);
+        case 5: return (int32_t)sizeof(ioq_callbacks);
         default: return 0;
     }
 }

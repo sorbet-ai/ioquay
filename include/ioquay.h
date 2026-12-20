@@ -83,7 +83,8 @@ typedef struct ioq_device {
 /* Version (IOQ_API_VERSION), miniaudio's version, the structs' sizes for a binding's layout check. */
 IOQ_API int32_t ioq_api_version(void);
 IOQ_API const char* ioq_miniaudio_version(void);
-IOQ_API int32_t ioq_sizeof(int32_t which); /* 0 ioq_device, 1 ioq_stream_config, 2 ioq_block, 3 ioq_stream_status, 4 ioq_event */
+IOQ_API int32_t ioq_sizeof(int32_t which); /* 0 ioq_device, 1 ioq_stream_config, 2 ioq_block, 3 ioq_stream_status, 4 ioq_event,
+                                              5 ioq_callbacks; 0 for any other */
 
 /* Starts the service thread and the audio system (IOQ_BACKEND_*). Opens no device. IOQ_OK,
  * IOQ_ERR_NO_CONTEXT, or IOQ_ERR_BAD_ARG (no such backend). Again while initialised: IOQ_OK (the
