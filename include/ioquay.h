@@ -168,7 +168,9 @@ typedef struct ioq_stream ioq_stream;
 IOQ_API ioq_stream* ioq_stream_open(const ioq_stream_config* c, const ioq_callbacks* cb);
 /* Stops and closes it; no callback runs after this returns. */
 IOQ_API void ioq_stream_close(ioq_stream* s);
-/* Starts a stream opened paused (on the service thread). IOQ_OK, or IOQ_ERR_OPEN (os_result: why). */
+/* Starts a stream opened paused (on the service thread). IOQ_OK (also when it runs already, or runs
+ * keep_running's null device), else the error it failed with: its device did not open (the
+ * status' error) or did not start (IOQ_ERR_OPEN, os_result: why). */
 IOQ_API int32_t ioq_stream_start(ioq_stream* s);
 /* 1: an output reads where the device plays (dev_pos / dev_us) at every callback, not every 8th. */
 IOQ_API void ioq_stream_measure(ioq_stream* s, int32_t on);

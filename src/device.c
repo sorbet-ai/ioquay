@@ -1373,7 +1373,14 @@ static void do_start(void* arg) {
     ioq_stream* s = q->s;
     q->rc = IOQ_OK;
     s->cfg.paused = 0; /* started: every reopen from now on starts it too */
-    if (!s->dev_open || s->started) return;
+    if (!s->dev_open) {
+        /* it did not open (and keeps no null device): why */
+        ma_mutex_lock(&G.lock);
+        q->rc = s->st.error ? s->st.error : IOQ_ERR_OPEN;
+        ma_mutex_unlock(&G.lock);
+        return;
+    }
+    if (s->started) return;
     const ma_result r = start_device(s);
     if (r == MA_SUCCESS) return;
     q->rc = IOQ_ERR_OPEN;

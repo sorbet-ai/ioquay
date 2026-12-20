@@ -322,6 +322,11 @@ static void test_null_session(void) {
     ioq_stream_status_get(s, &st);
     check(s && st.state == IOQ_STREAM_FAILED && st.error == IOQ_ERR_NOT_FOUND, "null: a device that is not there fails");
     ioq_stream_close(s);
+    c.paused = 1;
+    s = ioq_stream_open(&c, &cb);
+    check(ioq_stream_start(s) == IOQ_ERR_NOT_FOUND, "null: starting a stream whose device did not open: its error");
+    ioq_stream_close(s);
+    c.paused = 0;
     c.keep_running = 1;
     s = ioq_stream_open(&c, &cb);
     ioq_sleep_ms(150);
