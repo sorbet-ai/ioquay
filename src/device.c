@@ -164,7 +164,8 @@ static struct {
     uint32_t followed[2];
     volatile uint32_t told_default, told_devices;
     void* watch;
-    int32_t rt_service, timer_1ms, power_off;
+    int32_t rt_service, power_off; /* (set before ready) */
+    volatile uint32_t timer_1ms;    /* (the service thread's, read by ioq_rt_info) */
 
 #ifdef IOQ_TESTING
     volatile uint32_t late_us, late_every, late_out; /* ioq_test_late_buffers */
@@ -713,7 +714,7 @@ static void timer_follow(void) {
     int any = 0;
     for (int i = 0; i < IOQ_MAXSTREAMS; i++)
         if (G.streams[i] && G.streams[i]->dev_open && !G.streams[i]->on_null) any = 1;
-    G.timer_1ms = ioq_p_timer_1ms(any);
+    ioq_st(&G.timer_1ms, (uint32_t)ioq_p_timer_1ms(any));
 }
 
 static ma_result init_device(ioq_stream* s, ma_context* ctx, const ma_device_id* id, ma_share_mode mode, int period, int rate) {
@@ -1515,7 +1516,7 @@ IOQ_API int32_t ioq_output_sessions_active(const char* device) {
 
 IOQ_API void ioq_rt_info(int32_t* service_rt, int32_t* timer_1ms, int32_t* power_throttling_off) {
     if (service_rt) *service_rt = G.rt_service;
-    if (timer_1ms) *timer_1ms = G.timer_1ms;
+    if (timer_1ms) *timer_1ms = (int32_t)ioq_ld(&G.timer_1ms);
     if (power_throttling_off) *power_throttling_off = G.power_off;
 }
 

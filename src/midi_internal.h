@@ -49,7 +49,7 @@ typedef struct {
 } ioq_wms_endpoint;
 int ioq_wms_init(void); /* 1: there (its service and SDK), 0: not (ioq_wms_status says why) */
 void ioq_wms_shutdown(void);
-const char* ioq_wms_status(void);
+void ioq_wms_status(char* out, int max); /* (a copy: the worker may change it meanwhile) */
 int ioq_wms_enumerate(ioq_wms_endpoint* out, int max);
 int ioq_wms_open(const char* id, int slot, uint32_t session);
 void ioq_wms_close(int slot);

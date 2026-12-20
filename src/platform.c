@@ -554,11 +554,17 @@ int64_t ioq_clock_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
 }
 
+#if defined(__APPLE__)
+/* (the device threads and CoreMIDI's call it first, at once: one initialisation) */
+static mach_timebase_info_data_t g_tb;
+static pthread_once_t g_tb_once = PTHREAD_ONCE_INIT;
+static void tb_init(void) { mach_timebase_info(&g_tb); }
+#endif
+
 uint64_t ioq_p_device_time_us(uint64_t t) {
 #if defined(__APPLE__)
-    static mach_timebase_info_data_t tb;
-    if (tb.denom == 0) mach_timebase_info(&tb);
-    return (uint64_t)((double)t * tb.numer / tb.denom / 1000.0);
+    pthread_once(&g_tb_once, tb_init);
+    return (uint64_t)((double)t * g_tb.numer / g_tb.denom / 1000.0);
 #else
     return t / 1000u;
 #endif

@@ -96,7 +96,13 @@ struct Conn {
 // never destroyed: its thread runs until the process ends
 Worker& g_worker = *new Worker();
 bool g_on = false;
+// what the service said (ioq_wms_status): set on the worker, read on any thread
+std::mutex g_why_m;
 std::string g_why = "not started";
+void set_why(std::string w) {
+    std::lock_guard<std::mutex> l(g_why_m);
+    g_why = std::move(w);
+}
 MidiSession g_session{nullptr};
 Conn g_conn[IOQ_MIDI_MAX];
 #ifdef IOQ_TESTING
@@ -148,19 +154,25 @@ extern "C" int ioq_wms_init(void) {
         try {
             g_session = MidiSession::Create(winrt::to_hstring(ioq_midi_internal_client()));
             g_on = g_session != nullptr;
-            g_why = g_on ? "" : "Windows MIDI Services did not open a session";
+            set_why(g_on ? "" : "Windows MIDI Services did not open a session");
         } catch (hresult_error const& e) {
             g_on = false;
-            g_why = "Windows MIDI Services is not available (" + utf8(e.message()) + ")";
+            set_why("Windows MIDI Services is not available (" + utf8(e.message()) + ")");
         } catch (...) {
             g_on = false;
-            g_why = "Windows MIDI Services is not available";
+            set_why("Windows MIDI Services is not available");
         }
     });
     return g_on ? 1 : 0;
 }
 
-extern "C" const char* ioq_wms_status(void) { return g_why.c_str(); }
+extern "C" void ioq_wms_status(char* out, int max) {
+    if (!out || max <= 0) return;
+    std::lock_guard<std::mutex> l(g_why_m);
+    const size_t n = g_why.size() < (size_t)max - 1 ? g_why.size() : (size_t)max - 1;
+    memcpy(out, g_why.data(), n);
+    out[n] = 0;
+}
 
 extern "C" void ioq_wms_shutdown(void) {
     if (!g_on) return;
@@ -185,7 +197,7 @@ extern "C" void ioq_wms_shutdown(void) {
         g_session = nullptr;
     });
     g_on = false;
-    g_why = "not started";
+    set_why("not started");
 }
 
 extern "C" int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {

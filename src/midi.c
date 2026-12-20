@@ -330,7 +330,7 @@ static void set_live(mdev* d, int live) {
 /* built without the Windows MIDI Services SDK: no MIDI 2.0 */
 int ioq_wms_init(void) { return 0; }
 void ioq_wms_shutdown(void) {}
-const char* ioq_wms_status(void) { return "this build has no Windows MIDI Services support"; }
+void ioq_wms_status(char* out, int max) { copy_str(out, "this build has no Windows MIDI Services support", (size_t)max); }
 int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
     (void)out;
     (void)max;
@@ -1181,7 +1181,8 @@ IOQ_API int32_t ioq_midi_inject_ump(const char* id, const uint32_t* words, int32
 IOQ_API int32_t ioq_midi2_status(char* out, int32_t max) {
     if (!out || max <= 0) return IOQ_ERR_BAD_ARG;
 #if defined(_WIN32)
-    copy_str(out, ioq_midi_internal_inited() ? ioq_wms_status() : "not started", (size_t)max);
+    if (ioq_midi_internal_inited()) ioq_wms_status(out, max);
+    else copy_str(out, "not started", (size_t)max);
 #else
     out[0] = 0;
 #endif
