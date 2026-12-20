@@ -15,6 +15,20 @@
 /* src (UTF-8; NULL: "") into dst of cap bytes, NUL terminated, cut at a character's start */
 void ioq_p_copy(char* dst, const char* src, size_t cap);
 
+/* A lock (a mutex), static: IOQ_LOCK_INIT, nothing to make or free. Windows: an SRWLOCK. */
+#if defined(_WIN32)
+typedef struct {
+    void* p;
+} ioq_lock;
+#define IOQ_LOCK_INIT {0}
+#else
+#include <pthread.h>
+typedef pthread_mutex_t ioq_lock;
+#define IOQ_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+#endif
+void ioq_p_lock(ioq_lock* l);
+void ioq_p_unlock(ioq_lock* l);
+
 typedef void* ioq_thread;
 ioq_thread ioq_p_thread_start(void (*fn)(void*), void* arg); /* NULL on failure */
 void ioq_p_thread_join(ioq_thread t);

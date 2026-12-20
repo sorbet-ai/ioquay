@@ -144,8 +144,6 @@ static struct {
     int32_t backend;
     ma_context ctx, ctx_null;
     int ctx_null_ok;
-    ma_mutex lock; /* the published lists, statuses, the event log */
-    ma_mutex call; /* one caller's request at a time */
     ioq_thread thread;
     volatile uint32_t quit, ready; /* ready: 1 running, 2 the audio system did not start */
 
@@ -184,16 +182,20 @@ static struct {
 #endif
 } G;
 
+/* the published lists, statuses and the event log; one caller's request at a time (static: they
+   outlive G's resets) */
+static ioq_lock g_lock = IOQ_LOCK_INIT, g_call = IOQ_LOCK_INIT;
+
 /* ======================================================================== the service thread's work */
 
 static void run_on_service(void (*fn)(void*), void* arg) {
-    ma_mutex_lock(&G.call);
+    ioq_p_lock(&g_call);
     G.req_fn = fn;
     G.req_arg = arg;
     ioq_st(&G.req_pending, 1);
     ioq_p_signal_set(G.wake);
     ioq_p_signal_wait(G.done, -1);
-    ma_mutex_unlock(&G.call);
+    ioq_p_unlock(&g_call);
 }
 
 /* ======================================================================== events */
@@ -206,7 +208,7 @@ static int64_t ev_time(uint32_t t32) {
 }
 
 static void log_event(ioq_stream* s, int32_t type, int64_t t_us, int32_t a, int32_t b, int32_t c) {
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     if (t_us < G.ev_last_t) t_us = G.ev_last_t; /* the queues are drained one after the other: keep the log in order */
     G.ev_last_t = t_us;
     ioq_event* e = &G.evlog[G.ev_seq % IOQ_EVLOG];
@@ -219,7 +221,7 @@ static void log_event(ioq_stream* s, int32_t type, int64_t t_us, int32_t a, int3
     e->a = a;
     e->b = b;
     e->c = c;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
 }
 
 static void drain(ioq_stream* s) {
@@ -638,7 +640,7 @@ static void do_enumerate(void* arg) {
             }
         }
     }
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     const int same = nc == G.ncap && np == G.nplay && memcmp(G.caps, caps, sizeof(ioq_device) * (size_t)nc) == 0 &&
                      memcmp(G.plays, plays, sizeof(ioq_device) * (size_t)np) == 0;
     if (!same) {
@@ -648,7 +650,7 @@ static void do_enumerate(void* arg) {
         G.nplay = np;
         G.devices_gen++;
     }
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
 }
 
 /* the device a stream asks for: by id, else by exact name; "" the system's default now. 1 with its
@@ -775,9 +777,9 @@ static void drop_handles(ioq_stream* s) {
     s->evol = NULL;
     ioq_p_wasapi_clock_close(s->wclock);
     s->wclock = NULL;
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     s->st.clock = 0;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
 }
 
 /* starts an opened device (service thread); on failure it is closed, with its handles */
@@ -786,9 +788,9 @@ static ma_result start_device(ioq_stream* s) {
     if (r == MA_SUCCESS) {
         s->started = 1;
         if (!s->on_null) {
-            ma_mutex_lock(&G.lock);
+            ioq_p_lock(&g_lock);
             s->st.state = IOQ_STREAM_RUNNING;
-            ma_mutex_unlock(&G.lock);
+            ioq_p_unlock(&g_lock);
         }
         s->wd_count = ioq_ld(&s->callbacks);
         s->wd_us = s->stall_us = ioq_clock_us();
@@ -973,7 +975,7 @@ static void opened(ioq_stream* s, const opening* o) {
     wasapi_output(s, o->ddef);
 #endif
     begin_session(s);
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     ioq_stream_status* st = &s->st;
     st->state = IOQ_STREAM_OPENED; /* (RUNNING once started) */
     st->error = IOQ_OK;
@@ -995,18 +997,18 @@ static void opened(ioq_stream* s, const opening* o) {
     st->clock = s->wclock != NULL;
     st->note = ioq_policy_note(&s->pol, s->cfg.exclusive);
     st->session = s->session;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     log_event(s, IOQ_EV_OPEN, ioq_clock_us(), buffer, s->exclusive, s->rate);
 }
 
 static void open_failed(ioq_stream* s, int32_t err, int32_t os_result, int32_t excl_result) {
     drop_handles(s);
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     s->st.state = IOQ_STREAM_FAILED;
     s->st.error = err;
     s->st.os_result = os_result;
     s->st.excl_result = excl_result;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     log_event(s, IOQ_EV_FAILED, ioq_clock_us(), os_result, err, 0);
 }
 
@@ -1068,7 +1070,7 @@ static void open_null(ioq_stream* s) {
     device_latency(&s->dev, s->cfg.capture, &period, &buffer, &lat, &lat_us);
     s->period = period;
     begin_session(s);
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     ioq_stream_status* st = &s->st;
     st->rate = s->rate;
     st->channels = s->channels;
@@ -1078,7 +1080,7 @@ static void open_null(ioq_stream* s) {
     st->buffer = buffer;
     st->stream_latency = st->stream_latency_us = 0;
     st->session = s->session;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     if (s->cfg.paused) return;
     if (start_device(s) != MA_SUCCESS) s->on_null = 0;
 }
@@ -1111,9 +1113,9 @@ static void do_open(void* arg) {
 #endif
     ioq_stf(&s->vol_bits, 1.0f);
     s->st.capture = s->cfg.capture;
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     G.streams[slot] = s;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     open_device(s);
     if (!s->dev_open && s->cfg.keep_running) open_null(s);
     q->out = s;
@@ -1122,11 +1124,11 @@ static void do_open(void* arg) {
 static void do_close(void* arg) {
     ioq_stream* s = (ioq_stream*)arg;
     close_device(s);
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     for (int i = 0; i < IOQ_MAX_STREAMS; i++)
         if (G.streams[i] == s) G.streams[i] = NULL;
     G.ev_lost += ioq_ld(&s->evq.lost); /* (ioq_events_lost never goes down) */
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
 #ifdef IOQ_TESTING
     free(s->scratch);
 #endif
@@ -1164,15 +1166,15 @@ static void service_stream(ioq_stream* s) {
                 return;
             }
             open_null(s);
-            ma_mutex_lock(&G.lock);
+            ioq_p_lock(&g_lock);
             s->st.state = IOQ_STREAM_FAILED;
             s->st.error = IOQ_ERR_LOST;
-            ma_mutex_unlock(&G.lock);
+            ioq_p_unlock(&g_lock);
         } else {
-            ma_mutex_lock(&G.lock);
+            ioq_p_lock(&g_lock);
             s->st.state = IOQ_STREAM_LOST;
             s->st.error = IOQ_ERR_LOST;
-            ma_mutex_unlock(&G.lock);
+            ioq_p_unlock(&g_lock);
         }
         return;
     }
@@ -1214,9 +1216,9 @@ static void follow_default(ioq_stream* s) {
     char now[256];
     default_now(s, now);
     if (!now[0]) return;
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     const int same = !s->on_null && strcmp(now, s->st.device_id) == 0;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     if (same) return;
     close_device(s);
     open_device(s);
@@ -1329,11 +1331,6 @@ IOQ_API int32_t ioq_init(int32_t backend) {
 #ifdef IOQ_TESTING
     ioq_p_copy(G.test_default, IOQ_FAKE_ID, sizeof(G.test_default));
 #endif
-    if (ma_mutex_init(&G.lock) != MA_SUCCESS) return IOQ_ERR_NO_CONTEXT;
-    if (ma_mutex_init(&G.call) != MA_SUCCESS) {
-        ma_mutex_uninit(&G.lock);
-        return IOQ_ERR_NO_CONTEXT;
-    }
     G.wake = ioq_p_signal_new();
     G.done = ioq_p_signal_new();
     if (G.wake && G.done) G.thread = ioq_p_thread_start(service_main, NULL);
@@ -1342,8 +1339,6 @@ IOQ_API int32_t ioq_init(int32_t backend) {
         ioq_p_thread_join(G.thread); /* (it has returned) */
         ioq_p_signal_free(G.wake);
         ioq_p_signal_free(G.done);
-        ma_mutex_uninit(&G.call);
-        ma_mutex_uninit(&G.lock);
         memset(&G, 0, sizeof(G));
         return IOQ_ERR_NO_CONTEXT;
     }
@@ -1358,8 +1353,6 @@ IOQ_API void ioq_shutdown(void) {
     ioq_p_thread_join(G.thread);
     ioq_p_signal_free(G.wake);
     ioq_p_signal_free(G.done);
-    ma_mutex_uninit(&G.call);
-    ma_mutex_uninit(&G.lock);
     G_kept.ev_seq = G.ev_seq;
     G_kept.ev_lost = G.ev_lost;
     G_kept.devices_gen = G.devices_gen;
@@ -1377,31 +1370,31 @@ IOQ_API int32_t ioq_backend(void) { return G.inited ? G.backend : -1; }
 IOQ_API uint32_t ioq_enumerate(void) {
     if (!G.inited) return 0;
     run_on_service(do_enumerate, NULL);
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     const uint32_t g = G.devices_gen;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     return g;
 }
 
 IOQ_API int32_t ioq_device_count(int32_t capture) {
     if (!G.inited) return 0;
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     const int n = capture ? G.ncap : G.nplay;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     return n;
 }
 
 IOQ_API int32_t ioq_device_get(int32_t capture, int32_t i, ioq_device* out) {
     if (!G.inited) return IOQ_ERR_NOT_INITIALISED;
     if (!out) return IOQ_ERR_BAD_ARG;
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     const int n = capture ? G.ncap : G.nplay;
     int32_t rc = IOQ_ERR_BAD_ARG;
     if (i >= 0 && i < n) {
         *out = capture ? G.caps[i] : G.plays[i];
         rc = IOQ_OK;
     }
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     return rc;
 }
 
@@ -1443,20 +1436,20 @@ static void do_start(void* arg) {
     s->cfg.paused = 0; /* started: every reopen from now on starts it too */
     if (!s->dev_open) {
         /* it did not open (and keeps no null device): why */
-        ma_mutex_lock(&G.lock);
+        ioq_p_lock(&g_lock);
         q->rc = s->st.error ? s->st.error : IOQ_ERR_OPEN;
-        ma_mutex_unlock(&G.lock);
+        ioq_p_unlock(&g_lock);
         return;
     }
     if (s->started) return;
     const ma_result r = start_device(s);
     if (r == MA_SUCCESS) return;
     q->rc = IOQ_ERR_OPEN;
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     s->st.state = IOQ_STREAM_FAILED;
     s->st.error = IOQ_ERR_OPEN;
     s->st.os_result = r;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     log_event(s, IOQ_EV_FAILED, ioq_clock_us(), r, IOQ_ERR_OPEN, 0);
     if (s->cfg.keep_running) open_null(s);
 }
@@ -1478,9 +1471,9 @@ IOQ_API int32_t ioq_stream_number(ioq_stream* s) { return s ? s->number : 0; }
 IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out) {
     if (!G.inited) return IOQ_ERR_NOT_INITIALISED;
     if (!s || !out) return IOQ_ERR_BAD_ARG;
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     *out = s->st;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     out->volume = ioq_ldf(&s->vol_bits);
     out->rt = (int32_t)ioq_ld(&s->rt);
     out->learned = (int32_t)ioq_ld(&s->learned_pub);
@@ -1504,23 +1497,23 @@ IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out) {
 
 IOQ_API int32_t ioq_events(uint32_t after_seq, ioq_event* out, int32_t max) {
     if (!G.inited || !out || max <= 0) return 0;
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     uint32_t first = G.ev_seq > IOQ_EVLOG ? G.ev_seq - IOQ_EVLOG + 1 : 1;
     if (after_seq + 1 > first) first = after_seq + 1;
     int32_t n = 0;
     for (uint32_t q = first; q <= G.ev_seq && n < max; q++) out[n++] = G.evlog[(q - 1) % IOQ_EVLOG];
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     return n;
 }
 
 IOQ_API uint32_t ioq_events_lost(void) {
     if (!G.inited) return 0;
     uint32_t n = 0;
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     for (int i = 0; i < IOQ_MAX_STREAMS; i++)
         if (G.streams[i]) n += ioq_ld(&G.streams[i]->evq.lost);
     n += G.ev_lost;
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     return n;
 }
 
@@ -1537,10 +1530,10 @@ static void do_sessions(void* arg) {
     char id[256];
     ioq_p_copy(id, q->device, sizeof(id));
     /* a name: its id */
-    ma_mutex_lock(&G.lock);
+    ioq_p_lock(&g_lock);
     for (int i = 0; i < G.nplay; i++)
         if (strcmp(G.plays[i].name, q->device) == 0) ioq_p_copy(id, G.plays[i].id, sizeof(id));
-    ma_mutex_unlock(&G.lock);
+    ioq_p_unlock(&g_lock);
     q->out = G.backend == IOQ_BACKEND_SYSTEM ? ioq_p_output_sessions_active(id) : -1;
 }
 

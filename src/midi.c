@@ -32,16 +32,6 @@
 #  endif
 #  include <windows.h>
 #  include <mmsystem.h>
-typedef SRWLOCK ioq_lk;
-#  define IOQ_LK_INIT SRWLOCK_INIT
-static void lk(ioq_lk* l) { AcquireSRWLockExclusive(l); }
-static void ulk(ioq_lk* l) { ReleaseSRWLockExclusive(l); }
-#else
-#  include <pthread.h>
-typedef pthread_mutex_t ioq_lk;
-#  define IOQ_LK_INIT PTHREAD_MUTEX_INITIALIZER
-static void lk(ioq_lk* l) { pthread_mutex_lock(l); }
-static void ulk(ioq_lk* l) { pthread_mutex_unlock(l); }
 #endif
 
 #if defined(__APPLE__)
@@ -153,7 +143,7 @@ typedef struct {
 #endif
 } osdev;
 
-static ioq_lk g_table = IOQ_LK_INIT, g_deliver = IOQ_LK_INIT;
+static ioq_lock g_table = IOQ_LOCK_INIT, g_deliver = IOQ_LOCK_INIT;
 
 static struct {
     int inited;
@@ -240,9 +230,9 @@ static void to_sinks(const mdev* d, uint32_t session, const uint8_t* pk, int k) 
             M.sink_lost += (uint32_t)k;
             return;
         }
-        ulk(&g_deliver);
+        ioq_p_unlock(&g_deliver);
         ioq_sleep_ms(1);
-        lk(&g_deliver);
+        ioq_p_lock(&g_deliver);
     }
 }
 
@@ -251,7 +241,7 @@ static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int6
     if (slot < 0 || slot >= IOQ_MIDI_MAX) return 0;
     uint8_t pk[64 * 4];
     int total = 0;
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     mdev* d = &M.dev[slot];
     if (is_live(d, session)) {
         while (n > 0 && is_live(d, session)) { /* (to_midi1 lets the lock go: the input may close) */
@@ -271,7 +261,7 @@ static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int6
             t_delivering = 0;
         }
     }
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
     return total;
 }
 
@@ -300,7 +290,7 @@ static void ring_push_ump(int slot, uint32_t w, int64_t t) {
 int ioq_midi_deliver_ump(int slot, uint32_t session, const uint32_t* words, int n, int64_t t) {
     if (slot < 0 || slot >= IOQ_MIDI_MAX || n <= 0) return 0;
     int packets = 0;
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     mdev* d = &M.dev[slot];
     if (is_live(d, session)) {
         for (int i = 0; i < n; i += ioq_ump_words(words[i])) {
@@ -315,18 +305,18 @@ int ioq_midi_deliver_ump(int slot, uint32_t session, const uint32_t* words, int 
         if (M.ump) M.ump(M.user, words, n);
         t_delivering = 0;
     }
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
     return packets;
 }
 
 static void set_live(mdev* d, int live) {
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     if (live) {
         d->session++;
         ioq_midi_parser_reset(&d->parser);
     }
     d->live = live;
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
 }
 
 /* ======================================================================== the system: WinMM */
@@ -758,13 +748,13 @@ static void alsa_thread(void* arg) {
             if (!len) continue;
             int slot = -1;
             uint32_t session = 0;
-            lk(&g_deliver);
+            ioq_p_lock(&g_deliver);
             for (int i = 0; i < IOQ_MIDI_MAX && slot < 0; i++)
                 if (M.dev[i].live && !M.dev[i].is_virtual && M.dev[i].client == ev->source.client && M.dev[i].port == ev->source.port) {
                     slot = i;
                     session = M.dev[i].session;
                 }
-            ulk(&g_deliver);
+            ioq_p_unlock(&g_deliver);
             if (slot >= 0) deliver(slot, session, b, len, t);
         }
     }
@@ -968,11 +958,11 @@ static int alloc_slot(const char* id) {
     }
     if (best < 0) return -1;
     mdev* d = &M.dev[best];
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     const uint32_t session = d->session; /* sessions keep counting: a late callback never matches */
     memset(d, 0, sizeof(*d));
     d->session = session;
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
     d->used = 1;
     ioq_p_copy(d->id, id, sizeof(d->id));
     return best;
@@ -1093,7 +1083,7 @@ static char g_client[64] = "ioquay";
 const char* ioq_midi_internal_client(void) { return g_client; }
 
 IOQ_API int32_t ioq_midi_init(const char* client_name) {
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     int32_t r = IOQ_OK;
     if (!M.inited) {
         if (client_name && client_name[0]) ioq_p_copy(g_client, client_name, sizeof(g_client));
@@ -1103,48 +1093,48 @@ IOQ_API int32_t ioq_midi_init(const char* client_name) {
             refresh_locked();
         }
     }
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
     return r;
 }
 
 IOQ_API void ioq_midi_shutdown(void) {
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     for (int i = 0; i < IOQ_MIDI_MAX; i++)
         if (M.dev[i].used) forget(i);
     M.norder = 0;
     M.gen++;
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     M.midi1 = NULL;
     M.ump = NULL;
     M.user = NULL;
     M.rr = M.rw;
     M.lost = 0;
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
     if (M.inited) os_shutdown();
     M.inited = 0;
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
 }
 
 IOQ_API uint32_t ioq_midi_refresh(void) {
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     if (system_on()) refresh_locked();
     const uint32_t g = M.gen;
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
     return g;
 }
 
 IOQ_API int32_t ioq_midi_count(void) {
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     const int32_t n = M.norder;
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
     return n;
 }
 
 IOQ_API int32_t ioq_midi_get(int32_t i, ioq_midi_device* out) {
     if (!out) return IOQ_ERR_BAD_ARG;
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     if (i < 0 || i >= M.norder) {
-        ulk(&g_table);
+        ioq_p_unlock(&g_table);
         return IOQ_ERR_BAD_ARG;
     }
     const int s = M.order[i];
@@ -1160,35 +1150,35 @@ IOQ_API int32_t ioq_midi_get(int32_t i, ioq_midi_device* out) {
     out->os_error = d->os_error;
     out->protocol = d->protocol ? d->protocol : 1;
     ioq_p_copy(out->link, d->link, sizeof(out->link));
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     out->messages = d->messages;
     out->last_us = d->last_us;
-    ulk(&g_deliver);
-    ulk(&g_table);
+    ioq_p_unlock(&g_deliver);
+    ioq_p_unlock(&g_table);
     return IOQ_OK;
 }
 
 IOQ_API int32_t ioq_midi_open(const char* id) {
     if (!id) return IOQ_ERR_BAD_ARG;
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     int s = find(id);
     if (s >= 0 && M.dev[s].is_virtual) {
-        ulk(&g_table);
+        ioq_p_unlock(&g_table);
         return IOQ_OK;
     }
     if (!system_on()) {
-        ulk(&g_table);
+        ioq_p_unlock(&g_table);
         return IOQ_ERR_NOT_INITIALISED;
     }
     refresh_locked();
     s = find(id);
     if (s < 0 || !M.dev[s].present) {
-        ulk(&g_table);
+        ioq_p_unlock(&g_table);
         return IOQ_ERR_NOT_FOUND;
     }
     mdev* d = &M.dev[s];
     if (d->open) {
-        ulk(&g_table);
+        ioq_p_unlock(&g_table);
         return IOQ_OK;
     }
     set_live(d, 1); /* before the system starts it: the first message is not lost */
@@ -1201,16 +1191,16 @@ IOQ_API int32_t ioq_midi_open(const char* id) {
         set_live(d, 0);
         d->error = r;
     }
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
     return r;
 }
 
 IOQ_API int32_t ioq_midi_close(const char* id) {
     if (!id) return IOQ_ERR_BAD_ARG;
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     const int s = find(id);
     if (s < 0 || !M.dev[s].listed) {
-        ulk(&g_table);
+        ioq_p_unlock(&g_table);
         return IOQ_ERR_NOT_FOUND;
     }
     mdev* d = &M.dev[s];
@@ -1223,12 +1213,12 @@ IOQ_API int32_t ioq_midi_close(const char* id) {
         d->os_error = 0;
         d->gone = 0;
     }
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
     return IOQ_OK;
 }
 
 IOQ_API void ioq_midi_close_all(void) {
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     for (int i = 0; i < IOQ_MIDI_MAX; i++) {
         mdev* d = &M.dev[i];
         if (!d->used) continue;
@@ -1241,15 +1231,15 @@ IOQ_API void ioq_midi_close_all(void) {
         }
     }
     refresh_locked();
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
 }
 
 IOQ_API void ioq_midi_set_sinks(ioq_midi1_fn midi1, ioq_ump_fn ump, void* user) {
-    lk(&g_deliver); /* every sink call holds it: none is running once we have it */
+    ioq_p_lock(&g_deliver); /* every sink call holds it: none is running once we have it */
     M.midi1 = midi1;
     M.ump = ump;
     M.user = midi1 || ump ? user : NULL;
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
 }
 
 IOQ_API int32_t ioq_midi_current(int32_t* slot, int64_t* t_us) {
@@ -1286,15 +1276,15 @@ static int whole_packets(const uint32_t* words, int n) {
 
 IOQ_API int32_t ioq_midi_inject_ump(const char* id, const uint32_t* words, int32_t n) {
     if (!id || !id[0] || (n > 0 && !words) || n < 0 || !whole_packets(words, n)) return IOQ_ERR_BAD_ARG;
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     const int s = inject_slot(id, 2);
     if (s < 0) {
-        ulk(&g_table);
+        ioq_p_unlock(&g_table);
         return IOQ_ERR_MIDI_FULL;
     }
     const int live = M.dev[s].open;
     const uint32_t session = M.dev[s].session;
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
     if (!live) return 0;
     return ioq_midi_deliver_ump(s, session, words, n, now_us());
 }
@@ -1312,15 +1302,15 @@ IOQ_API int32_t ioq_midi2_status(char* out, int32_t max) {
 
 IOQ_API int32_t ioq_midi_inject(const char* id, const uint8_t* bytes, int32_t n) {
     if (!id || !id[0] || (n > 0 && !bytes) || n < 0) return IOQ_ERR_BAD_ARG;
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     const int s = inject_slot(id, 1);
     if (s < 0) {
-        ulk(&g_table);
+        ioq_p_unlock(&g_table);
         return IOQ_ERR_MIDI_FULL;
     }
     const int live = M.dev[s].open;
     const uint32_t session = M.dev[s].session;
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
     if (!live) return 0;
     return deliver(s, session, bytes, n, now_us());
 }
@@ -1328,23 +1318,23 @@ IOQ_API int32_t ioq_midi_inject(const char* id, const uint8_t* bytes, int32_t n)
 IOQ_API int32_t ioq_midi_events(ioq_midi_event* out, int32_t max) {
     if (!out || max <= 0) return 0;
     int32_t k = 0;
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     while (k < max && M.rr != M.rw) out[k++] = M.ring[M.rr++ % IOQ_MIDI_RING];
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
     return k;
 }
 
 IOQ_API uint32_t ioq_midi_events_lost(void) {
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     const uint32_t n = M.lost;
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
     return n;
 }
 
 IOQ_API uint32_t ioq_midi_sink_lost(void) {
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     const uint32_t n = M.sink_lost;
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
     return n;
 }
 
@@ -1353,7 +1343,7 @@ IOQ_API uint32_t ioq_midi_sink_lost(void) {
 
 /* ---- the test sinks */
 
-static ioq_lk g_test = IOQ_LK_INIT;
+static ioq_lock g_test = IOQ_LOCK_INIT;
 #define IOQ_TEST_SINK 65536
 static uint8_t g_tbuf[IOQ_TEST_SINK];
 static int g_tlen;
@@ -1361,24 +1351,24 @@ static int g_tlen;
 /* all or none, as sv_midi_write: 0 when the packets do not fit */
 IOQ_API int32_t ioq_test_midi_sink(void* user, const uint8_t* packets, int32_t n) {
     (void)user;
-    lk(&g_test);
+    ioq_p_lock(&g_test);
     const int fits = n > 0 && n <= IOQ_TEST_SINK - g_tlen;
     if (fits) {
         memcpy(g_tbuf + g_tlen, packets, (size_t)n);
         g_tlen += n;
     }
-    ulk(&g_test);
+    ioq_p_unlock(&g_test);
     return fits ? n : 0;
 }
 
 IOQ_API int32_t ioq_test_midi_sink_read(uint8_t* out, int32_t max) {
     if (!out || max <= 0) return 0;
-    lk(&g_test);
+    ioq_p_lock(&g_test);
     int c = g_tlen < max ? g_tlen : max;
     memcpy(out, g_tbuf, (size_t)c);
     memmove(g_tbuf, g_tbuf + c, (size_t)(g_tlen - c));
     g_tlen -= c;
-    ulk(&g_test);
+    ioq_p_unlock(&g_test);
     return c;
 }
 
@@ -1389,30 +1379,30 @@ static int g_tulen;
 
 IOQ_API int32_t ioq_test_ump_sink(void* user, const uint32_t* words, int32_t n) {
     (void)user;
-    lk(&g_test);
+    ioq_p_lock(&g_test);
     int c = n;
     if (c > (int)(IOQ_TEST_SINK / 4) - g_tulen) c = (int)(IOQ_TEST_SINK / 4) - g_tulen;
     if (c > 0) {
         memcpy(g_tubuf + g_tulen, words, (size_t)c * 4);
         g_tulen += c;
     }
-    ulk(&g_test);
+    ioq_p_unlock(&g_test);
     return n;
 }
 
 IOQ_API int32_t ioq_test_ump_sink_read(uint32_t* out, int32_t max) {
     if (!out || max <= 0) return 0;
-    lk(&g_test);
+    ioq_p_lock(&g_test);
     int c = g_tulen < max ? g_tulen : max;
     memcpy(out, g_tubuf, (size_t)c * 4);
     memmove(g_tubuf, g_tubuf + c, (size_t)(g_tulen - c) * 4);
     g_tulen -= c;
-    ulk(&g_test);
+    ioq_p_unlock(&g_test);
     return c;
 }
 
 IOQ_API void ioq_test_midi_system(const ioq_test_midi_port* ports, int32_t n) {
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     T.on = n >= 0;
     T.n = 0;
     for (int i = 0; i < n && i < IOQ_MIDI_MAX && ports; i++) {
@@ -1424,7 +1414,7 @@ IOQ_API void ioq_test_midi_system(const ioq_test_midi_port* ports, int32_t n) {
         o->protocol = 1;
         o->fake = 1;
     }
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
 }
 
 IOQ_API int32_t ioq_test_ump_source(char* id_out, int32_t max) {
@@ -1470,15 +1460,15 @@ IOQ_API int32_t ioq_test_ump_send(const uint32_t* words, int32_t n) {
 #endif
 
 int ioq_midi_internal_inited(void) {
-    lk(&g_table);
+    ioq_p_lock(&g_table);
     const int r = M.inited;
-    ulk(&g_table);
+    ioq_p_unlock(&g_table);
     return r;
 }
 
 int ioq_midi_internal_has_sink(void) {
-    lk(&g_deliver);
+    ioq_p_lock(&g_deliver);
     const int r = M.midi1 != NULL || M.ump != NULL;
-    ulk(&g_deliver);
+    ioq_p_unlock(&g_deliver);
     return r;
 }

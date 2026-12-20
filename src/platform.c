@@ -379,6 +379,10 @@ void ioq_p_thread_join(ioq_thread t) {
     CloseHandle((HANDLE)t);
 }
 
+_Static_assert(sizeof(ioq_lock) == sizeof(SRWLOCK), "ioq_lock holds an SRWLOCK");
+void ioq_p_lock(ioq_lock* l) { AcquireSRWLockExclusive((PSRWLOCK)l); }
+void ioq_p_unlock(ioq_lock* l) { ReleaseSRWLockExclusive((PSRWLOCK)l); }
+
 void* ioq_p_signal_new(void) { return CreateEventW(NULL, FALSE, FALSE, NULL); }
 void ioq_p_signal_set(void* s) { SetEvent((HANDLE)s); }
 void ioq_p_signal_wait(void* s, int ms) { WaitForSingleObject((HANDLE)s, ms < 0 ? INFINITE : (DWORD)ms); }
@@ -691,6 +695,9 @@ void ioq_p_thread_join(ioq_thread t) {
     pthread_join(*(pthread_t*)t, NULL);
     free(t);
 }
+
+void ioq_p_lock(ioq_lock* l) { pthread_mutex_lock(l); }
+void ioq_p_unlock(ioq_lock* l) { pthread_mutex_unlock(l); }
 
 typedef struct {
     pthread_mutex_t m;
