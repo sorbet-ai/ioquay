@@ -22,7 +22,7 @@
 /* ioquay_test.h's functions: none may be in a shipped library */
 static const char* const test_api[] = {"ioq_test_stream_open", "ioq_test_stream_volume", "ioq_test_late_buffers", "ioq_test_input", "ioq_selftest",
                                        "ioq_test_midi_sink", "ioq_test_midi_sink_read", "ioq_test_ump_sink", "ioq_test_ump_sink_read",
-                                       "ioq_test_ump_source", "ioq_test_ump_send", "ioq_midi_selftest", "ioq_test_default_output", "ioq_test_stream_fail"};
+                                       "ioq_test_ump_source", "ioq_test_ump_send", "ioq_midi_selftest", "ioq_test_default_output", "ioq_test_stream_fail", "ioq_test_midi_system"};
 
 static int shipped(const char* path) {
 #if defined(_WIN32)

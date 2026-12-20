@@ -29,8 +29,11 @@
  *
  * Devices are kept by a stable id: macOS, the source's kMIDIPropertyUniqueID in decimal; Windows,
  * the device name, with "#2", "#3", ... appended for duplicates in enumeration order (WinMM's
- * indices shift on hot-plug), or the MIDI 2.0 endpoint's id; Linux, "client name: port name". Each
- * id keeps its slot number (ioq_midi_device.slot) while the library stays initialised. There is no
+ * indices shift on hot-plug), or the MIDI 2.0 endpoint's id; Linux, "client name: port name", with
+ * " 2", " 3", ... for duplicates. Each id keeps its slot number (ioq_midi_device.slot) while the
+ * library stays initialised. An open input stays with its port (WinMM: its device interface; ALSA:
+ * its client and port): when one of two same-named devices goes, the other keeps the id it was
+ * opened under while open, though the system now enumerates it under the first's. There is no
  * hot-plug notification: ioq_midi_refresh re-enumerates and bumps the generation when the set
  * changed. An open input that disappears is closed and stays listed with present 0 and error
  * IOQ_ERR_MIDI_GONE; when it comes back it is listed again (present 1), closed, still with that

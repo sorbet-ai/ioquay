@@ -105,6 +105,7 @@ int ioq_midi_parse(ioq_midi_parser* p, const uint8_t* in, int n, uint8_t* out, i
 typedef struct {
     int used;
     char id[256], name[256];
+    char key[256]; /* the port it is bound to (osdev.key) */
     int present, listed, gone, open, is_virtual;
     int32_t error, os_error;
     uint64_t seen; /* the refresh that saw it last (slot reuse: the oldest goes first) */
@@ -125,10 +126,18 @@ typedef struct {
 #elif defined(IOQ_ALSA_SEQ)
     int client, port; /* the sequencer port */
 #endif
+#ifdef IOQ_TESTING
+    int fake; /* a port of ioq_test_midi_system's */
+#endif
 } mdev;
 
+/* One input of the system's enumeration. id: what the app keeps (stable across runs: a name with
+ * "#2" for the same name again, an endpoint's id); key: the port itself, while it is plugged in
+ * (WinMM: its device interface and the port's place on it; ALSA: the client and port; CoreMIDI and
+ * Windows MIDI Services: the id), "" when the system does not say. Same-named ports' ids follow
+ * the enumeration order, which shifts when one goes; an open input stays with its key. */
 typedef struct {
-    char id[256], name[256];
+    char id[256], name[256], key[256];
     int protocol;
     char link[256];
 #if defined(_WIN32)
@@ -138,6 +147,9 @@ typedef struct {
     MIDIEndpointRef src;
 #elif defined(IOQ_ALSA_SEQ)
     int client, port;
+#endif
+#ifdef IOQ_TESTING
+    int fake;
 #endif
 } osdev;
 
@@ -375,6 +387,22 @@ static void CALLBACK winmm_cb(HMIDIIN h, UINT msg, DWORD_PTR inst, DWORD_PTR p1,
     deliver((int)(inst & 0xFF), (uint32_t)(inst >> 8), b, len, t);
 }
 
+#ifndef DRV_QUERYDEVICEINTERFACE
+#define DRV_QUERYDEVICEINTERFACE (DRV_RESERVED + 12)
+#define DRV_QUERYDEVICEINTERFACESIZE (DRV_RESERVED + 13)
+#endif
+
+/* a WinMM input's device interface path (UTF-8, "" when the driver does not say) */
+static void winmm_interface(UINT i, char* out, int size) {
+    out[0] = 0;
+    ULONG bytes = 0;
+    if (midiInMessage((HMIDIIN)(UINT_PTR)i, DRV_QUERYDEVICEINTERFACESIZE, (DWORD_PTR)&bytes, 0) != MMSYSERR_NOERROR || bytes < 4 || bytes > 2048) return;
+    wchar_t path[1024];
+    if (midiInMessage((HMIDIIN)(UINT_PTR)i, DRV_QUERYDEVICEINTERFACE, (DWORD_PTR)path, bytes) != MMSYSERR_NOERROR) return;
+    path[bytes / sizeof(wchar_t) - 1] = 0;
+    if (WideCharToMultiByte(CP_UTF8, 0, path, -1, out, size, NULL, NULL) <= 0) out[0] = 0;
+}
+
 static int os_enumerate(osdev* out, int max) {
     UINT n = midiInGetNumDevs();
     int k = 0;
@@ -392,6 +420,16 @@ static int os_enumerate(osdev* out, int max) {
         copy_str(out[k].name, name, sizeof(out[k].name));
         if (dup == 1) copy_str(out[k].id, name, sizeof(out[k].id));
         else snprintf(out[k].id, sizeof(out[k].id), "%s#%d", name, dup);
+        /* the key: the device interface, and the port's place among its ports (in index order) */
+        char path[240];
+        winmm_interface(i, path, (int)sizeof(path));
+        out[k].key[0] = 0;
+        if (path[0]) {
+            int nth = 1;
+            for (int j = 0; j < k; j++)
+                if (strncmp(out[j].key, path, strlen(path)) == 0 && out[j].key[strlen(path)] == '|') nth++;
+            snprintf(out[k].key, sizeof(out[k].key), "%s|%d", path, nth);
+        }
         out[k].index = i;
         out[k].protocol = 1;
         out[k].wms = 0;
@@ -407,6 +445,7 @@ static int os_enumerate(osdev* out, int max) {
     const int n2 = ioq_wms_enumerate(e, max - k);
     for (int i = 0; i < n2 && k < max; i++) {
         copy_str(out[k].id, e[i].id, sizeof(out[k].id));
+        copy_str(out[k].key, e[i].id, sizeof(out[k].key));
         copy_str(out[k].name, e[i].name, sizeof(out[k].name));
         out[k].protocol = 2;
         out[k].wms = 1;
@@ -648,6 +687,7 @@ static int os_enumerate(osdev* out, int max) {
         }
         if (!out[k].name[0]) copy_str(out[k].name, "MIDI source", sizeof(out[k].name));
         snprintf(out[k].id, sizeof(out[k].id), "%d", (int)uid);
+        copy_str(out[k].key, out[k].id, sizeof(out[k].key));
         out[k].src = e;
         SInt32 proto = 0;
         out[k].protocol = MIDIObjectGetIntegerProperty(e, kMIDIPropertyProtocolID, &proto) == noErr && proto == kMIDIProtocol_2_0 ? 2 : 1;
@@ -811,6 +851,7 @@ static int os_enumerate(osdev* out, int max) {
             out[k].link[0] = 0;
             out[k].client = c;
             out[k].port = snd_seq_port_info_get_port(pi);
+            snprintf(out[k].key, sizeof(out[k].key), "%d:%d", c, out[k].port);
             k++;
         }
     }
@@ -859,6 +900,62 @@ static void os_shutdown(void) {}
 
 #endif
 
+/* ======================================================================== the system, or the tests' */
+
+#ifdef IOQ_TESTING
+/* ioq_test_midi_system: the fake system's inputs (on: listed instead of the system's) */
+static struct {
+    int on, n;
+    osdev os[IOQ_MIDI_MAX];
+} T;
+#endif
+
+/* the system's inputs are there to list and open: ioq_midi_init ran (or the tests' fake system is on) */
+static int system_on(void) {
+#ifdef IOQ_TESTING
+    if (T.on) return 1;
+#endif
+    return M.inited;
+}
+
+static int sys_enumerate(osdev* out, int max) {
+#ifdef IOQ_TESTING
+    if (T.on) {
+        const int n = T.n < max ? T.n : max;
+        memcpy(out, T.os, sizeof(osdev) * (size_t)n);
+        return n;
+    }
+    for (int i = 0; i < max; i++) out[i].fake = 0;
+#endif
+    return M.inited ? os_enumerate(out, max) : 0;
+}
+
+/* a slot bound to a port of the enumeration (its system handles, its key) */
+static void sys_take(mdev* d, const osdev* o) {
+    os_take(d, o);
+    copy_str(d->key, o->key, sizeof(d->key));
+#ifdef IOQ_TESTING
+    d->fake = o->fake;
+#endif
+}
+
+static int32_t sys_open(mdev* d, int slot) {
+#ifdef IOQ_TESTING
+    if (d->fake) {
+        d->os_error = 0;
+        return IOQ_OK;
+    }
+#endif
+    return os_open(d, slot);
+}
+
+static void sys_close(mdev* d) {
+#ifdef IOQ_TESTING
+    if (d->fake) return;
+#endif
+    os_close(d);
+}
+
 /* ======================================================================== the table (table lock) */
 
 static int find(const char* id) {
@@ -893,7 +990,7 @@ static int alloc_slot(const char* id) {
 static void close_dev(mdev* d) {
     if (!d->open) return;
     set_live(d, 0); /* nothing reaches the sink from here on */
-    if (!d->is_virtual) os_close(d);
+    if (!d->is_virtual) sys_close(d);
     d->open = 0;
 }
 
@@ -912,27 +1009,58 @@ static int refresh_locked(void) {
     int old[IOQ_MIDI_MAX], nold = M.norder;
     memcpy(old, M.order, sizeof(old));
     int changed = 0;
-    const int n = M.inited ? os_enumerate(M.os, IOQ_MIDI_MAX) : 0;
+    const int n = system_on() ? sys_enumerate(M.os, IOQ_MIDI_MAX) : 0;
     M.refreshes++;
     int was[IOQ_MIDI_MAX];
     for (int i = 0; i < IOQ_MIDI_MAX; i++) {
         was[i] = M.dev[i].present;
         if (M.dev[i].used && !M.dev[i].is_virtual) M.dev[i].present = 0;
     }
-    int order[IOQ_MIDI_MAX], k = 0;
+    /* An open input stays with its port (by its key), whatever id the enumeration gives the port
+       now: when one of two same-named ports goes, the other is enumerated under the first's id.
+       The ids that frees go, in order, to the ports whose own id an input kept that way holds. */
+    int slot_of[IOQ_MIDI_MAX], kept[IOQ_MIDI_MAX], spare[IOQ_MIDI_MAX], nspare = 0;
+    for (int i = 0; i < IOQ_MIDI_MAX; i++) kept[i] = 0;
     for (int j = 0; j < n; j++) {
-        int s = find(M.os[j].id);
-        if (s >= 0 && M.dev[s].is_virtual) continue; /* the system's id wins only when no virtual one has it */
+        slot_of[j] = -1;
+        if (!M.os[j].key[0]) continue;
+        for (int i = 0; i < IOQ_MIDI_MAX && slot_of[j] < 0; i++) {
+            const mdev* d = &M.dev[i];
+            if (d->used && d->open && !d->is_virtual && !kept[i] && strcmp(d->key, M.os[j].key) == 0) {
+                slot_of[j] = i;
+                kept[i] = 1;
+                if (strcmp(d->id, M.os[j].id) != 0) spare[nspare++] = j;
+            }
+        }
+    }
+    int order[IOQ_MIDI_MAX], k = 0, next_spare = 0;
+    for (int j = 0; j < n; j++) {
+        int s = slot_of[j];
+        if (s < 0) {
+            s = find(M.os[j].id);
+            if (s >= 0 && M.dev[s].is_virtual) continue; /* the system's id wins only when no virtual one has it */
+            if (s >= 0 && kept[s]) {
+                /* its id is an open input's, kept with its own port: this port takes a freed id */
+                if (next_spare >= nspare) continue;
+                copy_str(M.os[j].id, M.os[spare[next_spare++]].id, sizeof(M.os[j].id));
+                s = find(M.os[j].id);
+            }
+        }
         if (s < 0) s = alloc_slot(M.os[j].id);
         if (s < 0) continue;
         mdev* d = &M.dev[s];
+        if (d->open && d->key[0] && M.os[j].key[0] && strcmp(d->key, M.os[j].key) != 0) {
+            close_dev(d); /* its port went; another took its id */
+            d->error = IOQ_ERR_MIDI_GONE;
+            d->gone = 1;
+        }
         if (strcmp(d->name, M.os[j].name) != 0) {
             copy_str(d->name, M.os[j].name, sizeof(d->name));
             changed = 1;
         }
         d->present = 1;
         d->seen = M.refreshes;
-        if (!d->open) os_take(d, &M.os[j]);
+        if (!d->open) sys_take(d, &M.os[j]);
         if (strcmp(d->link, M.os[j].link) != 0) {
             copy_str(d->link, M.os[j].link, sizeof(d->link));
             changed = 1;
@@ -1008,7 +1136,7 @@ IOQ_API void ioq_midi_shutdown(void) {
 
 IOQ_API uint32_t ioq_midi_refresh(void) {
     lk(&g_table);
-    if (M.inited) refresh_locked();
+    if (system_on()) refresh_locked();
     const uint32_t g = M.gen;
     ulk(&g_table);
     return g;
@@ -1057,7 +1185,7 @@ IOQ_API int32_t ioq_midi_open(const char* id) {
         ulk(&g_table);
         return IOQ_OK;
     }
-    if (!M.inited) {
+    if (!system_on()) {
         ulk(&g_table);
         return IOQ_ERR_NOT_INITIALISED;
     }
@@ -1073,7 +1201,7 @@ IOQ_API int32_t ioq_midi_open(const char* id) {
         return IOQ_OK;
     }
     set_live(d, 1); /* before the system starts it: the first message is not lost */
-    const int32_t r = os_open(d, s);
+    const int32_t r = sys_open(d, s);
     if (r == IOQ_OK) {
         d->open = 1;
         d->error = IOQ_OK;
@@ -1290,6 +1418,22 @@ IOQ_API int32_t ioq_test_ump_sink_read(uint32_t* out, int32_t max) {
     g_tulen -= c;
     ulk(&g_test);
     return c;
+}
+
+IOQ_API void ioq_test_midi_system(const ioq_test_midi_port* ports, int32_t n) {
+    lk(&g_table);
+    T.on = n >= 0;
+    T.n = 0;
+    for (int i = 0; i < n && i < IOQ_MIDI_MAX && ports; i++) {
+        osdev* o = &T.os[T.n++];
+        memset(o, 0, sizeof(*o));
+        copy_str(o->id, ports[i].id, sizeof(o->id));
+        copy_str(o->name, ports[i].name, sizeof(o->name));
+        copy_str(o->key, ports[i].key, sizeof(o->key));
+        o->protocol = 1;
+        o->fake = 1;
+    }
+    ulk(&g_table);
 }
 
 IOQ_API int32_t ioq_test_ump_source(char* id_out, int32_t max) {

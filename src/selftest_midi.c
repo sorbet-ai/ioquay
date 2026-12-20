@@ -491,6 +491,58 @@ static void test_swap_while_refused(void) {
     ioq_midi_close("selftest-swapped");
 }
 
+/* the device with that id in the list: 1 found */
+static int listed(const char* id, ioq_midi_device* d) {
+    for (int i = 0; i < ioq_midi_count(); i++)
+        if (ioq_midi_get(i, d) == IOQ_OK && strcmp(d->id, id) == 0) return 1;
+    return 0;
+}
+
+static ioq_test_midi_port port(const char* id, const char* name, const char* key) {
+    ioq_test_midi_port p;
+    memset(&p, 0, sizeof(p));
+    snprintf(p.id, sizeof(p.id), "%s", id);
+    snprintf(p.name, sizeof(p.name), "%s", name);
+    snprintf(p.key, sizeof(p.key), "%s", key);
+    return p;
+}
+
+/* two same-named inputs open (WinMM: "X" and "X#2"); the first unplugged: the second is enumerated
+ * as "X" now, but the input open as "X#2" stays open on it, and "X" is gone */
+static void test_same_names(void) {
+    ioq_test_midi_port two[2] = {port("X", "X", "dev-a"), port("X#2", "X", "dev-b")};
+    ioq_test_midi_system(two, 2);
+    ioq_midi_refresh();
+    const int opened = ioq_midi_open("X") == IOQ_OK && ioq_midi_open("X#2") == IOQ_OK;
+    ioq_test_midi_port b_only[1] = {port("X", "X", "dev-b")};
+    ioq_test_midi_system(b_only, 1);
+    ioq_midi_refresh();
+    ioq_midi_device a, b;
+    const int la = listed("X", &a), lb = listed("X#2", &b);
+    check(opened && lb && b.open && b.present && b.error == IOQ_OK && la && !a.open && !a.present && a.error == IOQ_ERR_MIDI_GONE,
+          "midi: of two same-named inputs open, the first unplugged: the second stays open under its id, the first is gone");
+    /* a third of the same name plugged while the second is open: it takes the id the first had */
+    ioq_test_midi_port bc[2] = {port("X", "X", "dev-b"), port("X#2", "X", "dev-c")};
+    ioq_test_midi_system(bc, 2);
+    ioq_midi_refresh();
+    const int lc = listed("X", &a);
+    listed("X#2", &b);
+    check(lc && a.present && !a.open && b.open && b.present && ioq_midi_count() == 2, "midi: a third plugged meanwhile is listed under the id that was free");
+    /* the one unplugged while nothing is open, another in its place: not open, nothing gone */
+    ioq_midi_close("X#2");
+    ioq_test_midi_port c_only[1] = {port("X", "X", "dev-c")};
+    ioq_test_midi_system(c_only, 1);
+    ioq_midi_refresh();
+    check(ioq_midi_open("X") == IOQ_OK && listed("X", &a) && a.open, "midi: a same-named input opens by the id it is enumerated under");
+    ioq_test_midi_system(c_only, 0);
+    ioq_midi_refresh();
+    check(listed("X", &a) && !a.open && !a.present && a.error == IOQ_ERR_MIDI_GONE, "midi: and when it goes, it is gone");
+    ioq_test_midi_system(NULL, -1);
+    ioq_midi_close("X");
+    ioq_midi_close("X#2");
+    ioq_midi_refresh();
+}
+
 void ioq_selftest_midi(void (*say_fn)(const char* fmt, ...), void (*check_fn)(int ok, const char* what)) {
     say = say_fn;
     check = check_fn;
@@ -502,6 +554,7 @@ void ioq_selftest_midi(void (*say_fn)(const char* fmt, ...), void (*check_fn)(in
         test_refusing_sink();
         test_close_while_refused();
         test_swap_while_refused();
+        test_same_names();
         test_swap();
         test_ump();
         test_type2();

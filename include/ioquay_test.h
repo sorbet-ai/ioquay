@@ -73,6 +73,14 @@ IOQ_API int32_t ioq_test_midi_sink(void* user, const uint8_t* packets, int32_t n
 IOQ_API int32_t ioq_test_midi_sink_read(uint8_t* out, int32_t max);
 IOQ_API int32_t ioq_test_ump_sink(void* user, const uint32_t* words, int32_t n);
 IOQ_API int32_t ioq_test_ump_sink_read(uint32_t* out, int32_t max);
+/* A fake system's MIDI inputs instead of the system's (n < 0: the system's again): ioq_midi_refresh
+ * lists them by their ids (as the system's enumeration would give them, "#2" and all) and keys (the
+ * port behind the id: an open input stays with its port); opening one opens nothing. Works without
+ * ioq_midi_init. */
+typedef struct ioq_test_midi_port {
+    char id[256], name[256], key[256];
+} ioq_test_midi_port;
+IOQ_API void ioq_test_midi_system(const ioq_test_midi_port* ports, int32_t n);
 /* A MIDI 2.0 source of the system that this process sends into: macOS, a CoreMIDI virtual source
  * of protocol 2.0; Windows, Windows MIDI Services' diagnostic loopback (A sends, B is listed as the
  * input). ioq_test_ump_source writes the id of the input that receives it (open that) and returns
