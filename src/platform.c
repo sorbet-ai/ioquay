@@ -421,6 +421,25 @@ static int bluetooth_by_topology(const wchar_t* id, int capture) {
     return ioq_bus_from_text(u) == IOQ_BUS_BLUETOOTH;
 }
 
+/* the endpoint's form factor (PKEY_AudioEndpoint_FormFactor, EndpointFormFactor), -1 unknown */
+#define IOQ_FORM_DIGITAL_DISPLAY 9 /* DigitalAudioDisplayDevice: an HDMI or DisplayPort display */
+static int form_factor(const wchar_t* id, int capture) {
+    static const PROPERTYKEY kFormFactor = {{0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 0};
+    IMMDevice* dev = get_device(id, capture ? eCapture : eRender);
+    if (!dev) return -1;
+    int ff = -1;
+    IPropertyStore* ps = NULL;
+    if (SUCCEEDED(IMMDevice_OpenPropertyStore(dev, STGM_READ, &ps)) && ps) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(IPropertyStore_GetValue(ps, &kFormFactor, &v)) && v.vt == VT_UI4) ff = (int)v.ulVal;
+        PropVariantClear(&v);
+        IPropertyStore_Release(ps);
+    }
+    IMMDevice_Release(dev);
+    return ff;
+}
+
 /* the bus a device node's instance id names (upper case): its bus driver's (ioq_bus_from_text:
  * BTHENUM, BTHHFENUM, BTHLEDevice / BTHLE, USB\, HDAUDIO, INTELAUDIO), else a virtual or PCI one */
 static int bus_of_node(const char* did) {
@@ -435,10 +454,11 @@ static int bus_of_node(const char* did) {
 
 /* Walks up from the endpoint's device node: the first bus it hangs on says how it is connected (an
  * A2DP or hands-free endpoint under BTHENUM / BTHHFENUM, a Bluetooth LE Audio one under BTHLEDevice
- * / BTHLE, a USB DAC under USB\, onboard codecs under HDAUDIO or INTELAUDIO, whose HDMI /
- * DisplayPort function names itself in the friendly name); USB IDs from any node on the way. Where
- * the tree says nothing, a Bluetooth endpoint is told by its topology. (On the service thread: COM
- * is there.) */
+ * / BTHLE, a USB DAC under USB\, onboard codecs under HDAUDIO or INTELAUDIO, and a graphics card's
+ * under PCI); USB IDs from any node on the way. Where the tree says nothing, a Bluetooth endpoint is
+ * told by its topology. An HDMI or DisplayPort output (a codec function under HDAUDIO, INTELAUDIO
+ * or a graphics card) is told by its form factor, a digital display. (The name is not needed. On
+ * the service thread: COM is there.) */
 int ioq_p_bus(const void* native_id, const char* name, int capture, int32_t* vid, int32_t* pid) {
     (void)name;
     const wchar_t* id = (const wchar_t*)native_id;
@@ -465,6 +485,7 @@ int ioq_p_bus(const void* native_id, const char* name, int capture, int32_t* vid
         }
     }
     if ((bus == IOQ_BUS_UNKNOWN || bus == IOQ_BUS_VIRTUAL) && bluetooth_by_topology(id, capture)) bus = IOQ_BUS_BLUETOOTH;
+    if ((bus == IOQ_BUS_BUILTIN || bus == IOQ_BUS_PCI || bus == IOQ_BUS_UNKNOWN) && form_factor(id, capture) == IOQ_FORM_DIGITAL_DISPLAY) bus = IOQ_BUS_HDMI;
     if (bus != IOQ_BUS_USB) *vid = *pid = 0; /* (a Bluetooth device's would be its radio's) */
     return bus;
 }
