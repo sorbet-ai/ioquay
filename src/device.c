@@ -758,7 +758,18 @@ static void uninit_device(ioq_stream* s) {
     s->dev_open = 0;
 }
 
-/* starts an opened device (service thread); on failure it is closed */
+/* the system handles an open holds besides the device: an exclusive output's volume, its clock */
+static void drop_handles(ioq_stream* s) {
+    ioq_p_endpoint_volume_close(s->evol);
+    s->evol = NULL;
+    ioq_p_wasapi_clock_close(s->wclock);
+    s->wclock = NULL;
+    ma_mutex_lock(&G.lock);
+    s->st.clock = 0;
+    ma_mutex_unlock(&G.lock);
+}
+
+/* starts an opened device (service thread); on failure it is closed, with its handles */
 static ma_result start_device(ioq_stream* s) {
     const ma_result r = ma_device_start(&s->dev);
     if (r == MA_SUCCESS) {
@@ -767,17 +778,10 @@ static ma_result start_device(ioq_stream* s) {
         s->wd_us = s->stall_us = ioq_clock_us();
     } else {
         uninit_device(s);
+        drop_handles(s); /* (keep_running's null device must not read the dead device's clock or volume) */
     }
     timer_follow();
     return r;
-}
-
-/* the system handles an open holds besides the device: an exclusive output's volume, its clock */
-static void drop_handles(ioq_stream* s) {
-    ioq_p_endpoint_volume_close(s->evol);
-    s->evol = NULL;
-    ioq_p_wasapi_clock_close(s->wclock);
-    s->wclock = NULL;
 }
 
 /* what an open found (service thread): the device for the status, why it is not exclusive, and an
@@ -1058,7 +1062,6 @@ static void open_null(ioq_stream* s) {
     st->period = period;
     st->buffer = buffer;
     st->stream_latency = st->stream_latency_us = 0;
-    st->clock = 0;
     st->session = s->session;
     ma_mutex_unlock(&G.lock);
     if (s->cfg.paused) return;
