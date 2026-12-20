@@ -812,6 +812,13 @@ static int32_t os_init(void) {
     }
     ioq_st(&A.quit, 0);
     A.thread = ioq_p_thread_start(alsa_thread, NULL);
+    if (!A.thread) { /* (no thread: no input would ever deliver) */
+        snd_seq_close(A.seq);
+        A.seq = NULL;
+        for (int k = 0; k < 2; k++) close(A.wake[k]);
+        A.wake[0] = A.wake[1] = -1;
+        return IOQ_ERR_MIDI_SYSTEM;
+    }
     return IOQ_OK;
 }
 
