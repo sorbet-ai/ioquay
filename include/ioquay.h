@@ -179,10 +179,10 @@ IOQ_API int32_t ioq_stream_start(ioq_stream* s);
 IOQ_API void ioq_stream_measure(ioq_stream* s, int32_t on);
 
 /* stream states */
-#define IOQ_STREAM_CLOSED 0
 #define IOQ_STREAM_RUNNING 1
 #define IOQ_STREAM_LOST 2   /* was running, stopped by itself (unplugged); closed (keep_running: FAILED) */
 #define IOQ_STREAM_FAILED 3 /* could not be opened, or lost with keep_running: the callback runs without a device */
+#define IOQ_STREAM_OPENED 4 /* opened paused, not started yet (ioq_stream_start): no callback runs */
 
 /* why exclusive mode was not used (ioq_stream_status.excl_result) */
 #define IOQ_EXCL_NONE 0           /* not asked, or exclusive */

@@ -777,6 +777,11 @@ static ma_result start_device(ioq_stream* s) {
     const ma_result r = ma_device_start(&s->dev);
     if (r == MA_SUCCESS) {
         s->started = 1;
+        if (!s->on_null) {
+            ma_mutex_lock(&G.lock);
+            s->st.state = IOQ_STREAM_RUNNING;
+            ma_mutex_unlock(&G.lock);
+        }
         s->wd_count = ioq_ld(&s->callbacks);
         s->wd_us = s->stall_us = ioq_clock_us();
     } else {
@@ -962,7 +967,7 @@ static void opened(ioq_stream* s, const opening* o) {
     begin_session(s);
     ma_mutex_lock(&G.lock);
     ioq_stream_status* st = &s->st;
-    st->state = IOQ_STREAM_RUNNING;
+    st->state = IOQ_STREAM_OPENED; /* (RUNNING once started) */
     st->error = IOQ_OK;
     st->os_result = 0;
     copy_str(st->device_id, o->id, sizeof(st->device_id));

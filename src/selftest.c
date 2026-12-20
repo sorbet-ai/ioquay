@@ -271,10 +271,12 @@ static void test_null_session(void) {
     ioq_sleep_ms(100);
     const uint32_t before = p->fn_calls;
     ioq_stream_status_get(s, &st);
-    const int rate_known = st.rate == 48000 && st.period == 256;
+    const int rate_known = st.rate == 48000 && st.period == 256 && st.state == IOQ_STREAM_OPENED;
     const int32_t started = ioq_stream_start(s);
     ioq_sleep_ms(100);
-    check(before == 0 && rate_known && started == IOQ_OK && p->fn_calls > 3, "null: a stream opened paused: its rate and period known, no callback until started");
+    ioq_stream_status_get(s, &st);
+    check(before == 0 && rate_known && started == IOQ_OK && p->fn_calls > 3 && st.state == IOQ_STREAM_RUNNING,
+          "null: a stream opened paused: OPENED, its rate and period known, no callback until started, then RUNNING");
     ioq_stream_close(s);
     free(p);
 
