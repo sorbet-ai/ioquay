@@ -349,10 +349,11 @@ int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
     (void)max;
     return 0;
 }
-int ioq_wms_open(const char* id, int slot, uint32_t session) {
+int ioq_wms_open(const char* id, int slot, uint32_t session, int32_t* hresult) {
     (void)id;
     (void)slot;
     (void)session;
+    *hresult = 0;
     return IOQ_ERR_NOT_FOUND;
 }
 void ioq_wms_close(int slot) { (void)slot; }
@@ -479,11 +480,7 @@ static void os_take(mdev* d, const osdev* o) {
 }
 
 static int32_t os_open(mdev* d, int slot) {
-    if (d->wms) {
-        const int32_t r = ioq_wms_open(d->id, slot, d->session);
-        d->os_error = r == IOQ_OK ? 0 : r;
-        return r;
-    }
+    if (d->wms) return ioq_wms_open(d->id, slot, d->session, &d->os_error);
     HMIDIIN h = NULL;
     MMRESULT r = midiInOpen(&h, d->index, (DWORD_PTR)winmm_cb, (DWORD_PTR)refcon(slot, d->session), CALLBACK_FUNCTION);
     d->os_error = (int32_t)r;

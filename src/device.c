@@ -884,7 +884,7 @@ static ma_result open_system(ioq_stream* s, opening* o) {
         if (r == MA_SUCCESS) {
             s->exclusive = 1;
         } else {
-            o->excl_result = r; /* MA_BUSY: another program holds it */
+            o->excl_result = r == MA_BUSY ? IOQ_EXCL_BUSY : r; /* (WASAPI's AUDCLNT_E_DEVICE_IN_USE is MA_BUSY) */
             drop_handles(s);
         }
     }

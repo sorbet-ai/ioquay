@@ -247,7 +247,8 @@ extern "C" int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
     return k;
 }
 
-extern "C" int ioq_wms_open(const char* id, int slot, uint32_t session) {
+extern "C" int ioq_wms_open(const char* id, int slot, uint32_t session, int32_t* hresult) {
+    *hresult = 0;
     if (!g_on || slot < 0 || slot >= IOQ_MIDI_MAX || strncmp(id, kPrefix, strlen(kPrefix)) != 0) return IOQ_ERR_NOT_FOUND;
     int32_t r = IOQ_ERR_MIDI_OPEN;
     g_worker.run([&] {
@@ -278,6 +279,9 @@ extern "C" int ioq_wms_open(const char* id, int slot, uint32_t session) {
             }
             k.c = c;
             r = IOQ_OK;
+        } catch (hresult_error const& e) {
+            *hresult = (int32_t)e.code();
+            r = IOQ_ERR_MIDI_OPEN;
         } catch (...) {
             r = IOQ_ERR_MIDI_OPEN;
         }

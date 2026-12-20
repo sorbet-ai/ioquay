@@ -188,10 +188,10 @@ IOQ_API void ioq_stream_measure(ioq_stream* s, int32_t on);
 
 /* why exclusive mode was not used (ioq_stream_status.excl_result) */
 #define IOQ_EXCL_NONE 0           /* not asked, or exclusive */
-#define IOQ_EXCL_BUSY -17         /* another program holds the device (MA_BUSY) */
 #define IOQ_EXCL_NO_VOLUME -1000  /* its system volume could not be read (exclusive would bypass it) */
 #define IOQ_EXCL_POLICY -1001     /* the Bluetooth policy: it glitched at every exclusive buffer tried */
 #define IOQ_EXCL_NA -1002         /* this system has no exclusive mode */
+#define IOQ_EXCL_BUSY -1003       /* another program holds the device (WASAPI: AUDCLNT_E_DEVICE_IN_USE) */
 /* any other value: miniaudio's ma_result of the failed exclusive attempt */
 
 /* the policy's note (ioq_stream_status.note): why the buffer is what it is */
@@ -208,7 +208,8 @@ IOQ_API void ioq_stream_measure(ioq_stream* s, int32_t on);
 
 /* Every field 4 bytes wide (no padding). */
 typedef struct ioq_stream_status {
-    int32_t state, error, os_result; /* IOQ_STREAM_*, IOQ_ERR_*, the system's code of a failure (ma_result) */
+    int32_t state, error, os_result; /* IOQ_STREAM_*, IOQ_ERR_*, miniaudio's code of a failure (ma_result: the
+                                        system's own is miniaudio's to map; 0 for this library's own errors) */
     int32_t capture;
     char device_id[256], device_name[256]; /* what opened ("" none) */
     int32_t rate, channels, bits, exclusive; /* bits: the device's format, 16, 24, 32, -32 (float) */
@@ -240,7 +241,8 @@ IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out); /*
 #define IOQ_EV_LATE 1     /* a wake-up later than 1.5 periods + 1 ms after the one before. a: interval us, b: period us */
 #define IOQ_EV_SLOW 2     /* a callback took more than 7/8 of the period. a: its us, b: period us */
 #define IOQ_EV_STALL 3    /* no wake-up for 200 ms */
-#define IOQ_EV_FAILED 4   /* the device failed or went away. a: ma_result */
+#define IOQ_EV_FAILED 4   /* the device failed, would not open, or went away. a: miniaudio's ma_result (0: the
+                             error is this library's own), b: IOQ_ERR_* */
 #define IOQ_EV_REOPEN 5   /* opened again by itself. a: 1 a glitch storm, 2 the policy, 3 at once after its device
                              failed (keep_running), 4 the system's default moved (a stream on ""); b: the
                              policy's learned frames */

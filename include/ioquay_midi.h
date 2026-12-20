@@ -78,7 +78,8 @@ typedef struct ioq_midi_device {
     int64_t last_us;    /* ioq_clock_us of its last message, 0: none yet */
     int32_t present;    /* 1: the system lists it now (virtual: 1) */
     int32_t is_virtual; /* 1: made by ioq_midi_inject, no system port */
-    int32_t os_error;   /* the system's code of the last failure (MMRESULT, OSStatus, ALSA's), 0 none */
+    int32_t os_error;   /* the system's code of the last failure (MMRESULT, Windows MIDI Services' HRESULT,
+                           OSStatus, ALSA's), 0 none */
     int32_t protocol;   /* 1: MIDI 1.0, 2: MIDI 2.0 UMP */
     char link[256];     /* the physical device: two inputs with the same non-empty link are two views of one
                            port (Windows: a MIDI 2.0 endpoint and the WinMM port Windows MIDI Services makes

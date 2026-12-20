@@ -51,7 +51,7 @@ int ioq_wms_init(void); /* 1: there (its service and SDK), 0: not (ioq_wms_statu
 void ioq_wms_shutdown(void);
 void ioq_wms_status(char* out, int max); /* (a copy: the worker may change it meanwhile) */
 int ioq_wms_enumerate(ioq_wms_endpoint* out, int max);
-int ioq_wms_open(const char* id, int slot, uint32_t session);
+int ioq_wms_open(const char* id, int slot, uint32_t session, int32_t* hresult); /* hresult: the service's error, 0 none */
 void ioq_wms_close(int slot);
 /* the WinMM input (index, name) is the endpoint's j-th MIDI 1.0 port (midi.c) */
 int ioq_wms_port_is(const ioq_wms_endpoint* e, int j, unsigned index, const char* name);
