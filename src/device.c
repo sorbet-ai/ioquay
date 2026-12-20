@@ -241,20 +241,22 @@ static void post_event(ioq_stream* s, int service, int32_t type, int32_t a, int3
     else ioq_evq_push(&s->evq, type, ioq_now_us32(), a, b, 0);
 }
 
-/* service: 1 when the service thread calls (a stall), which logs directly (the queue has one producer) */
+/* service: 1 when the service thread calls (a stall), which logs directly (the queue has one
+ * producer). The spinlock guards only the policy and the storm window: nothing that can block (the
+ * service thread's log_event takes a mutex) runs while the device thread may spin on it. */
 static void glitch_from(ioq_stream* s, int service, int32_t type, int64_t t_ns, int32_t a, int32_t b, int policy) {
     ioq_inc(&s->glitches);
     if (type == IOQ_EV_LATE) ioq_inc(&s->late);
     if (type == IOQ_EV_SLOW) ioq_inc(&s->slow);
     post_event(s, service, type, a, b);
     ma_spinlock_lock(&s->glock);
-    int stepped = 0;
+    int stepped = 0, learned = 0;
     if (policy && s->exclusive && !ioq_ld(&s->want_reopen)) {
         const int act = ioq_policy_glitch(&s->pol, t_ns, s->period);
         ioq_st(&s->learned_pub, (uint32_t)s->pol.learned);
         ioq_st(&s->tried_pub, (uint32_t)s->pol.tried);
         if (act != IOQ_POLICY_NONE) {
-            post_event(s, service, IOQ_EV_POLICY, s->pol.learned, s->period);
+            learned = s->pol.learned;
             ioq_st(&s->want_reopen, RE_POLICY);
             stepped = 1;
         }
@@ -270,6 +272,9 @@ static void glitch_from(ioq_stream* s, int service, int32_t type, int64_t t_ns, 
         }
     }
     ma_spinlock_unlock(&s->glock);
+    /* (the reopen is logged after it: the service thread drains the queue once the device thread
+       is joined) */
+    if (stepped) post_event(s, service, IOQ_EV_POLICY, learned, s->period);
 }
 
 static void glitch(ioq_stream* s, int32_t type, int64_t t_ns, int32_t a, int32_t b, int policy) { glitch_from(s, 0, type, t_ns, a, b, policy); }
@@ -374,6 +379,51 @@ static void capture_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     account(s, d, n, t0);
 }
 
+/* where the output plays, by its own clock (WASAPI's IAudioClock, Core Audio's presentation time):
+ * every callback while measuring, every 8th otherwise; the smoothed distance from what plays to the
+ * callback's first frame */
+static void where_it_plays(ioq_stream* s, int64_t t0_ns, ioq_block* b) {
+    if (!ioq_ld(&s->measure) && (++s->clock_n & 7u) != 0) return;
+    int64_t pos = 0, tus = 0;
+#if defined(_WIN32)
+    if (!(s->wclock && ioq_p_wasapi_clock_read(s->wclock, s->rate, &pos, &tus))) tus = 0;
+#elif defined(__APPLE__)
+    pos = s->frames; /* this buffer's first frame is presented at its time stamp */
+    tus = s->play_host_us;
+#endif
+    if (!tus) return;
+    b->dev_pos = pos;
+    b->dev_us = tus;
+    const double ahead = (double)(s->frames - pos) - ((double)(t0_ns / 1000 - tus)) * s->rate / 1e6;
+    if (ahead >= 0 && ahead < s->rate) {
+        s->ahead_s = s->ahead_n ? s->ahead_s + 0.05 * (ahead - s->ahead_s) : ahead;
+        s->ahead_n++;
+        if (s->ahead_n > 4) ioq_stf(&s->ahead_bits, (float)s->ahead_s);
+    }
+}
+
+/* the library's last stages of an output: an exclusive output's system volume (the mixer applies
+ * it to a shared one only), ramped over the block when it moves, each step from the start so the
+ * ramp ends on the target exactly; then the fade in of an open */
+static void last_stages(ioq_stream* s, float* o, ma_uint32 n, int ch) {
+    const float t = ioq_ldf(&s->vol_bits), from = s->vol_cur;
+    if (t != from) {
+        const float span = t - from, len = (float)(n ? n : 1);
+        for (ma_uint32 i = 0; i < n; i++) {
+            const float g = i + 1 == n ? t : from + span * ((float)(i + 1) / len);
+            for (int c = 0; c < ch; c++) o[(size_t)i * ch + c] *= g;
+        }
+        s->vol_cur = t;
+    } else if (t != 1.0f) {
+        for (size_t i = 0; i < (size_t)n * ch; i++) o[i] *= t;
+    }
+    for (ma_uint32 i = 0; i < n && s->fade_done < s->fade_total; i++) {
+        const float g = (float)(s->fade_done + 1) / (float)s->fade_total;
+        for (int c = 0; c < ch; c++) o[(size_t)i * ch + c] *= g;
+        s->fade_done++;
+    }
+}
+
 static void playback_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     (void)in;
     ioq_stream* s = (ioq_stream*)d->pUserData;
@@ -391,52 +441,9 @@ static void playback_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     b.rate = (int32_t)d->sampleRate;
     b.flags = s->on_null ? IOQ_BLOCK_NO_DEVICE : 0;
     b.session = s->session;
-    /* where the output plays, by its own clock: every callback while measuring, every 8th otherwise */
-    if (ioq_ld(&s->measure) || (++s->clock_n & 7u) == 0) {
-        int64_t pos = 0, tus = 0;
-#if defined(_WIN32)
-        if (!(s->wclock && ioq_p_wasapi_clock_read(s->wclock, s->rate, &pos, &tus))) tus = 0;
-#elif defined(__APPLE__)
-        if (s->play_host_us) {
-            pos = s->frames; /* this buffer's first frame is presented at its time stamp */
-            tus = s->play_host_us;
-        }
-#endif
-        if (tus) {
-            b.dev_pos = pos;
-            b.dev_us = tus;
-            /* frames between what plays now and this callback's first frame */
-            const double ahead = (double)(s->frames - pos) - ((double)(t0 / 1000 - tus)) * s->rate / 1e6;
-            if (ahead >= 0 && ahead < s->rate) {
-                s->ahead_s = s->ahead_n ? s->ahead_s + 0.05 * (ahead - s->ahead_s) : ahead;
-                s->ahead_n++;
-                if (s->ahead_n > 4) ioq_stf(&s->ahead_bits, (float)s->ahead_s);
-            }
-        }
-    }
+    where_it_plays(s, t0, &b);
     s->cb.fn(s->cb.user, o, &b);
-    {
-        /* an exclusive output's system volume (the mixer applies it to a shared one only), ramped over
-           the block when it moves; each step from the start, so the ramp ends on the target exactly */
-        const float t = ioq_ldf(&s->vol_bits), from = s->vol_cur;
-        if (t != from) {
-            const float span = t - from, len = (float)(n ? n : 1);
-            for (ma_uint32 i = 0; i < n; i++) {
-                const float g = i + 1 == n ? t : from + span * ((float)(i + 1) / len);
-                for (int c = 0; c < ch; c++) o[(size_t)i * ch + c] *= g;
-            }
-            s->vol_cur = t;
-        } else if (t != 1.0f) {
-            for (size_t i = 0; i < (size_t)n * ch; i++) o[i] *= t;
-        }
-    }
-    if (s->fade_done < s->fade_total) {
-        for (ma_uint32 i = 0; i < n && s->fade_done < s->fade_total; i++) {
-            const float g = (float)(s->fade_done + 1) / (float)s->fade_total;
-            for (int c = 0; c < ch; c++) o[(size_t)i * ch + c] *= g;
-            s->fade_done++;
-        }
-    }
+    last_stages(s, o, n, ch);
     if (s->cb.post) s->cb.post(s->cb.user, o, &b);
     s->frames += n;
     ioq_inc(&s->callbacks);
@@ -484,34 +491,27 @@ static void native_format(const ma_device_info* info, ioq_device* d) {
     d->native_channels = c;
 }
 
+/* the system's own id in a miniaudio device id: WASAPI's wide endpoint id, Core Audio's UID, the
+ * ALSA name */
+static const void* native_id(const ma_device_id* id) {
+#if defined(_WIN32)
+    return id->wasapi;
+#elif defined(__APPLE__)
+    return id->coreaudio;
+#else
+    return id->alsa;
+#endif
+}
+
 static void id_text(const ma_device_id* id, const char* name, char* out) {
     out[0] = 0;
-    if (G.backend == IOQ_BACKEND_SYSTEM) {
-#if defined(_WIN32)
-        ioq_p_wide_to_utf8(id->wasapi, out, 256);
-#elif defined(__APPLE__)
-        copy_str(out, id->coreaudio, 256);
-#else
-        copy_str(out, id->alsa, 256);
-#endif
-    }
+    if (G.backend == IOQ_BACKEND_SYSTEM) ioq_p_id_text(native_id(id), out, 256);
     if (!out[0]) copy_str(out, name, 256);
 }
 
 static int32_t bus_of(const ma_device_id* id, const char* name, int capture, int32_t* vid, int32_t* pid) {
     *vid = *pid = 0;
-    if (G.backend != IOQ_BACKEND_SYSTEM) return IOQ_BUS_UNKNOWN;
-#if defined(_WIN32)
-    (void)name;
-    return ioq_p_bus_w(id->wasapi, capture, vid, pid);
-#elif defined(__APPLE__)
-    (void)name;
-    (void)capture;
-    return ioq_p_bus_uid(id->coreaudio, vid, pid);
-#else
-    (void)capture;
-    return ioq_p_bus_alsa(id->alsa, name, vid, pid);
-#endif
+    return G.backend == IOQ_BACKEND_SYSTEM ? ioq_p_bus(native_id(id), name, capture, vid, pid) : IOQ_BUS_UNKNOWN;
 }
 
 /* Windows: the device's minimum and default period (frames), from IAudioClient::GetDevicePeriod on
@@ -599,27 +599,30 @@ static void do_enumerate(void* arg) {
     ma_mutex_unlock(&G.lock);
 }
 
-/* a device by id or exact name ("" the default: *found 0); 0 when there is none */
-static int find_device(int capture, const char* want, ma_device_id* id, ma_device_info* info, int* found) {
-    *found = 0;
-    if (!want || !want[0]) return 1;
+/* the device a stream asks for: by id, else by exact name; "" the system's default (*named 0: it is
+ * opened as the default, followed when it changes; its entry is for the policy, zeroed when none is
+ * listed). 0 when there is none. */
+static int find_device(int capture, const char* want, ma_device_id* id, ma_device_info* info, int* named) {
+    memset(id, 0, sizeof(*id));
+    memset(info, 0, sizeof(*info));
+    *named = want[0] != 0;
     ma_device_info *pp = NULL, *pc = NULL;
     ma_uint32 np = 0, nc = 0;
-    if (ma_context_get_devices(&G.ctx, &pp, &np, &pc, &nc) != MA_SUCCESS) return 0;
-    ma_device_info* list = capture ? pc : pp;
+    if (ma_context_get_devices(&G.ctx, &pp, &np, &pc, &nc) != MA_SUCCESS) return !*named;
+    const ma_device_info* list = capture ? pc : pp;
     const ma_uint32 n = capture ? nc : np;
     for (int pass = 0; pass < 2; pass++)
         for (ma_uint32 i = 0; i < n; i++) {
             char idt[256];
             id_text(&list[i].id, list[i].name, idt);
-            if (pass == 0 ? strcmp(idt, want) == 0 : strcmp(list[i].name, want) == 0) {
+            const int match = !*named ? pass == 0 && list[i].isDefault : strcmp(pass == 0 ? idt : list[i].name, want) == 0;
+            if (match) {
                 *id = list[i].id;
                 *info = list[i];
-                *found = 1;
                 return 1;
             }
         }
-    return 0;
+    return !*named;
 }
 
 /* after init: what the device really took (its buffer per wake-up) and what the system adds */
@@ -665,7 +668,7 @@ static void timer_follow(void) {
     G.timer_1ms = ioq_p_timer_1ms(any);
 }
 
-static ma_result init_device(ioq_stream* s, ma_context* ctx, const ma_device_id* id, ma_share_mode mode, int period) {
+static ma_result init_device(ioq_stream* s, ma_context* ctx, const ma_device_id* id, ma_share_mode mode, int period, int rate) {
     const int capture = s->cfg.capture;
     ma_device_config c = ma_device_config_init(capture ? ma_device_type_capture : ma_device_type_playback);
     if (capture) {
@@ -679,7 +682,7 @@ static ma_result init_device(ioq_stream* s, ma_context* ctx, const ma_device_id*
         c.playback.channels = (ma_uint32)(s->cfg.channels > 0 ? s->cfg.channels : 2);
         c.playback.shareMode = mode;
     }
-    c.sampleRate = (ma_uint32)(s->cfg.rate > 0 ? s->cfg.rate : 0);
+    c.sampleRate = (ma_uint32)(rate > 0 ? rate : 0);
     if (ctx->backend == ma_backend_null && c.sampleRate == 0) c.sampleRate = 48000;
     c.periodSizeInFrames = (ma_uint32)(period > 0 ? period : 0);
     if (mode == ma_share_mode_exclusive) c.periods = 1; /* event driven, one period per buffer (WASAPI double-buffers it) */
@@ -697,188 +700,159 @@ static ma_result init_device(ioq_stream* s, ma_context* ctx, const ma_device_id*
     c.wasapi.noAutoConvertSRC = MA_TRUE; /* also lets IAudioClient3 low-latency shared mode in */
     c.wasapi.noDefaultQualitySRC = MA_TRUE;
     c.wasapi.sharedPeriodAtLeast = s->cfg.shared_queue > 0 ? MA_TRUE : MA_FALSE;
-    c.wasapi.sharedQueueFrames = 0;
+    c.wasapi.sharedQueueFrames = 0; /* (set once the period is known: wasapi_output) */
     return ma_device_init(ctx, &c, &s->dev);
 }
 
-/* the published status after an open (service thread) */
-static void publish_open(ioq_stream* s, const char* id_text_s, const char* name, int bus, int32_t dmin, int32_t ddef) {
-    ma_mutex_lock(&G.lock);
-    ioq_stream_status* st = &s->st;
-    copy_str(st->device_id, id_text_s, sizeof(st->device_id));
-    copy_str(st->device_name, name, sizeof(st->device_name));
-    st->rate = s->rate;
-    st->channels = s->channels;
-    st->exclusive = s->exclusive;
-    st->period = s->period;
-    st->bus = bus;
-    st->period_min = dmin;
-    st->period_default = ddef;
-    ma_mutex_unlock(&G.lock);
+/* uninitialises the stream's device (service thread): joins its thread, no callback after this */
+static void uninit_device(ioq_stream* s) {
+    ioq_st(&s->closing, 1);
+    ma_device_uninit(&s->dev);
+    ioq_st(&s->closing, 0);
+    s->dev_open = 0;
 }
 
 /* starts an opened device (service thread); on failure it is closed */
 static ma_result start_device(ioq_stream* s) {
     const ma_result r = ma_device_start(&s->dev);
-    if (r != MA_SUCCESS) {
-        ioq_st(&s->closing, 1);
-        ma_device_uninit(&s->dev);
-        ioq_st(&s->closing, 0);
-        s->dev_open = 0;
-        timer_follow();
-        return r;
+    if (r == MA_SUCCESS) {
+        s->started = 1;
+        s->wd_count = ioq_ld(&s->callbacks);
+        s->wd_us = s->stall_us = ioq_clock_us();
+    } else {
+        uninit_device(s);
     }
-    s->started = 1;
-    s->wd_count = ioq_ld(&s->callbacks);
-    s->wd_us = s->stall_us = ioq_clock_us();
     timer_follow();
-    return MA_SUCCESS;
+    return r;
 }
 
-/* opens the stream's device (service thread): the device, the policy, exclusive or shared */
-static void open_device(ioq_stream* s) {
+/* the system handles an open holds besides the device: an exclusive output's volume, its clock */
+static void drop_handles(ioq_stream* s) {
+    ioq_p_endpoint_volume_close(s->evol);
+    s->evol = NULL;
+    ioq_p_wasapi_clock_close(s->wclock);
+    s->wclock = NULL;
+}
+
+/* what an open found (service thread): the device for the status, why it is not exclusive, and an
+ * error of this library's (0: miniaudio's result says why) */
+typedef struct {
+    char id[256], name[256];
+    int32_t bus, dmin, ddef, excl_result, err;
+} opening;
+
+/* a fake endpoint (tests): a null device with a fake endpoint's description and the policy */
+static ma_result open_fake(ioq_stream* s, opening* o) {
+    ioq_device fd;
+    fake_endpoint(&s->cfg, &fd);
+    copy_str(o->id, fd.id, sizeof(o->id));
+    copy_str(o->name, fd.name, sizeof(o->name));
+    o->bus = fd.bus;
+    o->dmin = fd.period_min;
+    o->ddef = fd.period_default;
+    ioq_policy_device(&s->pol, o->id, o->bus, s->cfg.learned);
+    const int f = ioq_policy_frames(&s->pol, s->cfg.period, o->dmin, o->ddef);
+    s->exclusive = s->cfg.exclusive && !ioq_policy_shared_only(&s->pol);
+    if (s->cfg.exclusive && !s->exclusive) o->excl_result = IOQ_EXCL_POLICY;
+    return init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, s->exclusive ? f : o->ddef, s->cfg.rate);
+}
+
+static ma_result open_null_device(ioq_stream* s, opening* o) {
+    copy_str(o->id, "null", sizeof(o->id));
+    copy_str(o->name, "no audio device", sizeof(o->name));
+    return init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, s->cfg.period > 0 ? s->cfg.period : 256, s->cfg.rate);
+}
+
+/* a device of the system (of the null backend's, under IOQ_BACKEND_NULL): exclusive when asked and
+ * the policy and its volume allow, else shared */
+static ma_result open_system(ioq_stream* s, opening* o) {
     const int capture = s->cfg.capture;
     ma_device_id id;
     ma_device_info info;
-    memset(&id, 0, sizeof(id));
-    memset(&info, 0, sizeof(info));
-    int found = 0;
-    s->exclusive = 0;
-    s->on_null = 0;
-    int32_t excl_result = IOQ_EXCL_NONE, os_result = 0, err = IOQ_OK, bus = IOQ_BUS_UNKNOWN, dmin = 0, ddef = 0;
-    char idt[256], name[256];
-    idt[0] = name[0] = 0;
-    ma_result r = MA_ERROR;
-    const int fake = s->cfg.fake && !capture;
-    const int null_dev = (s->cfg.null_device || fake) && G.ctx_null_ok;
-
-    if (fake) {
-        ioq_device fd;
-        fake_endpoint(&s->cfg, &fd);
-        bus = fd.bus;
-        dmin = fd.period_min;
-        ddef = fd.period_default;
-        copy_str(idt, fd.id, sizeof(idt));
-        copy_str(name, fd.name, sizeof(name));
-        ioq_policy_device(&s->pol, idt, bus, s->cfg.learned);
-        const int f = ioq_policy_frames(&s->pol, s->cfg.period, dmin, ddef);
-        s->exclusive = s->cfg.exclusive && !ioq_policy_shared_only(&s->pol);
-        if (s->cfg.exclusive && !s->exclusive) excl_result = IOQ_EXCL_POLICY;
-        r = init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, s->exclusive ? f : ddef);
-    } else if (null_dev) {
-        copy_str(idt, "null", sizeof(idt));
-        copy_str(name, "no audio device", sizeof(name));
-        r = init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, s->cfg.period > 0 ? s->cfg.period : 256);
-    } else {
-        if (!find_device(capture, s->cfg.device, &id, &info, &found)) {
-            err = IOQ_ERR_NOT_FOUND;
-            goto failed;
+    int named;
+    if (!find_device(capture, s->cfg.device, &id, &info, &named)) {
+        o->err = IOQ_ERR_NOT_FOUND;
+        return MA_DOES_NOT_EXIST;
+    }
+    if (capture && G.backend == IOQ_BACKEND_SYSTEM) {
+        /* macOS asks the user before an app may use audio input */
+        const int mic = ioq_p_mic_status();
+        if (mic == 0 || mic == 1 || mic == 2) {
+            if (mic == 0) ioq_p_mic_request();
+            o->err = IOQ_ERR_PERMISSION;
+            return MA_ACCESS_DENIED;
         }
-        const ma_device_id* pid = found ? &id : NULL;
-        ma_device_id pol_id; /* the device the policy is about: the one asked, or the default now */
-        ma_device_info pol_info;
-        int pol_found = found;
-        if (found) {
-            pol_id = id;
-            pol_info = info;
-        } else {
-            ma_device_info *pp = NULL, *pc = NULL;
-            ma_uint32 np = 0, nc = 0;
-            if (ma_context_get_devices(&G.ctx, &pp, &np, &pc, &nc) == MA_SUCCESS) {
-                ma_device_info* list = capture ? pc : pp;
-                const ma_uint32 n = capture ? nc : np;
-                for (ma_uint32 i = 0; i < n && !pol_found; i++)
-                    if (list[i].isDefault) {
-                        pol_id = list[i].id;
-                        pol_info = list[i];
-                        pol_found = 1;
-                    }
-            }
-        }
-        if (capture && G.backend == IOQ_BACKEND_SYSTEM) {
-            /* macOS asks the user before an app may use audio input */
-            const int mic = ioq_p_mic_status();
-            if (mic == 0 || mic == 1 || mic == 2) {
-                if (mic == 0) ioq_p_mic_request();
-                err = IOQ_ERR_PERMISSION;
-                goto failed;
-            }
-        }
-        device_periods(capture ? ma_device_type_capture : ma_device_type_playback, pid, &dmin, &ddef);
-        int want_excl = s->cfg.exclusive && G.backend == IOQ_BACKEND_SYSTEM;
+    }
+    const ma_device_id* pid = named ? &id : NULL; /* NULL: the default, followed */
+    device_periods(capture ? ma_device_type_capture : ma_device_type_playback, pid, &o->dmin, &o->ddef);
+    int want_excl = s->cfg.exclusive && G.backend == IOQ_BACKEND_SYSTEM;
 #if !defined(_WIN32)
-        if (want_excl) excl_result = IOQ_EXCL_NA;
-        want_excl = 0;
+    if (want_excl) o->excl_result = IOQ_EXCL_NA;
+    want_excl = 0;
 #endif
-        if (want_excl) {
-            int32_t vid, pidn;
-            const int b = pol_found ? bus_of(&pol_id, pol_info.name, capture, &vid, &pidn) : IOQ_BUS_UNKNOWN;
-            char k[256];
-            if (pol_found) id_text(&pol_id, pol_info.name, k);
-            else copy_str(k, "", sizeof(k));
-            ioq_policy_device(&s->pol, k, b, s->cfg.learned);
-            if (ioq_policy_shared_only(&s->pol)) {
-                excl_result = IOQ_EXCL_POLICY;
-                want_excl = 0;
-            }
+    if (want_excl) {
+        char k[256];
+        int32_t vid, usb_pid;
+        id_text(&id, info.name, k);
+        ioq_policy_device(&s->pol, k, bus_of(&id, info.name, capture, &vid, &usb_pid), s->cfg.learned);
+        if (ioq_policy_shared_only(&s->pol)) {
+            o->excl_result = IOQ_EXCL_POLICY;
+            want_excl = 0;
         }
-#if defined(_WIN32)
-        if (want_excl && !capture) {
-            /* exclusive bypasses the Windows mixer and its volume: the callback applies the volume, so
-               an output whose volume cannot be read plays shared */
-            s->evol = ioq_p_endpoint_volume_open(pid ? pid->wasapi : NULL);
-            if (!s->evol) {
-                excl_result = IOQ_EXCL_NO_VOLUME;
-                want_excl = 0;
-            }
-        }
-#endif
-        if (want_excl) {
-            const int f = ioq_policy_frames(&s->pol, s->cfg.period, dmin, ddef);
-            r = init_device(s, &G.ctx, pid, ma_share_mode_exclusive, f);
-            if (r == MA_SUCCESS) s->exclusive = 1;
-            else excl_result = r; /* MA_BUSY: another program holds it */
-        }
-        if (r != MA_SUCCESS && s->evol) {
-            ioq_p_endpoint_volume_close(s->evol);
-            s->evol = NULL;
-        }
-        if (r != MA_SUCCESS) r = init_device(s, &G.ctx, pid, ma_share_mode_shared, s->cfg.period);
-    }
-    if (r != MA_SUCCESS) {
-        err = IOQ_ERR_OPEN;
-        os_result = r;
-        goto failed;
-    }
-    s->dev_open = 1;
-    s->rate = (int)s->dev.sampleRate;
-    s->channels = (int)(capture ? s->dev.capture.channels : s->dev.playback.channels);
-    int32_t buffer = 0, lat = 0, period = 0, lat_us = 0;
-    device_latency(&s->dev, capture, &period, &buffer, &lat, &lat_us);
-    s->period = period;
-    if (!fake && !null_dev) {
-        const ma_device_id* did = capture ? &s->dev.capture.id : &s->dev.playback.id;
-        const char* dname = capture ? s->dev.capture.name : s->dev.playback.name;
-        id_text(did, dname, idt);
-        copy_str(name, dname, sizeof(name));
-        int32_t vid, pidn;
-        bus = bus_of(did, dname, capture, &vid, &pidn);
-        if (s->exclusive) ioq_policy_device(&s->pol, idt, bus, s->cfg.learned);
     }
 #if defined(_WIN32)
-    if (s->dev.pContext->backend == ma_backend_wasapi && !capture) {
-        if (s->cfg.shared_queue > 0 && !s->exclusive) {
-            /* periods queued at most: IAudioClient3's engine period, else (IAudioClient) at least the
-               device's default period, which the engine takes at each pass */
-            ma_uint32 per = s->dev.wasapi.periodSizeInFramesPlayback;
-            if (!s->dev.wasapi.sharedLowLatencyPlayback && ddef > 0 && per < (ma_uint32)ddef) per = (ma_uint32)ddef;
-            s->dev.wasapi.sharedQueueFrames = (ma_uint32)s->cfg.shared_queue * per;
-            s->period = (int)per; /* (what the app writes per wake-up) */
+    if (want_excl && !capture) {
+        /* exclusive bypasses the Windows mixer and its volume: the callback applies the volume, so
+           an output whose volume cannot be read plays shared */
+        s->evol = ioq_p_endpoint_volume_open(pid ? pid->wasapi : NULL);
+        if (!s->evol) {
+            o->excl_result = IOQ_EXCL_NO_VOLUME;
+            want_excl = 0;
         }
-        s->wclock = ioq_p_wasapi_clock_open(s->dev.wasapi.pAudioClientPlayback);
     }
 #endif
-    /* the device thread's state for this session (no callback runs yet) */
+    ma_result r = MA_ERROR;
+    if (want_excl) {
+        r = init_device(s, &G.ctx, pid, ma_share_mode_exclusive, ioq_policy_frames(&s->pol, s->cfg.period, o->dmin, o->ddef), s->cfg.rate);
+        if (r == MA_SUCCESS) {
+            s->exclusive = 1;
+        } else {
+            o->excl_result = r; /* MA_BUSY: another program holds it */
+            drop_handles(s);
+        }
+    }
+    if (r != MA_SUCCESS) r = init_device(s, &G.ctx, pid, ma_share_mode_shared, s->cfg.period, s->cfg.rate);
+    if (r != MA_SUCCESS) return r;
+    /* what opened */
+    const ma_device_id* did = capture ? &s->dev.capture.id : &s->dev.playback.id;
+    const char* dname = capture ? s->dev.capture.name : s->dev.playback.name;
+    int32_t vid, usb_pid;
+    id_text(did, dname, o->id);
+    copy_str(o->name, dname, sizeof(o->name));
+    o->bus = bus_of(did, dname, capture, &vid, &usb_pid);
+    return MA_SUCCESS;
+}
+
+#if defined(_WIN32)
+/* a WASAPI output, after its init (service thread): a shared one's queue limit, and its clock */
+static void wasapi_output(ioq_stream* s, int32_t ddef) {
+    if (s->dev.pContext->backend != ma_backend_wasapi || s->cfg.capture) return;
+    if (s->cfg.shared_queue > 0 && !s->exclusive) {
+        /* periods queued at most: IAudioClient3's engine period, else (IAudioClient) at least the
+           device's default period, which the engine takes at each pass */
+        ma_uint32 per = s->dev.wasapi.periodSizeInFramesPlayback;
+        if (!s->dev.wasapi.sharedLowLatencyPlayback && ddef > 0 && per < (ma_uint32)ddef) per = (ma_uint32)ddef;
+        s->dev.wasapi.sharedQueueFrames = (ma_uint32)s->cfg.shared_queue * per;
+        s->period = (int)per; /* (what the app writes per wake-up) */
+    }
+    s->wclock = ioq_p_wasapi_clock_open(s->dev.wasapi.pAudioClientPlayback);
+}
+#endif
+
+/* the device thread's state for a session of a device just opened (service thread; no callback
+ * runs yet): frames from 0, the timing, the fade, the volume */
+static void begin_session(ioq_stream* s) {
+    const int capture = s->cfg.capture;
     memset(&s->tm, 0, sizeof(s->tm));
     s->tm.preroll = !capture;
     s->frames = 0;
@@ -898,54 +872,58 @@ static void open_device(ioq_stream* s) {
     ioq_st(&s->lost_evt, 0);
     ioq_st(&s->learned_pub, (uint32_t)s->pol.learned);
     ioq_st(&s->tried_pub, (uint32_t)s->pol.tried);
-    {
-        float v = 1.0f;
-        if (s->evol) {
-            const float rv = ioq_p_endpoint_volume_read(s->evol);
-            v = rv >= 0 ? rv : 1.0f;
-        } else if (s->dev.pContext->backend == ma_backend_null && !capture && s->cfg.test_volume_on) {
-            v = s->cfg.test_volume;
-        }
-        ioq_stf(&s->vol_bits, v);
-        s->vol_cur = v; /* the first block starts at the volume */
-    }
-    ma_mutex_lock(&G.lock);
-    s->st.state = IOQ_STREAM_RUNNING;
-    s->st.error = IOQ_OK;
-    s->st.os_result = 0;
-    s->st.bits = bits_of(capture ? s->dev.capture.internalFormat : s->dev.playback.internalFormat);
-    s->st.buffer = buffer;
-    s->st.stream_latency = lat;
-    s->st.stream_latency_us = lat_us;
-    s->st.excl_result = excl_result;
-    s->st.clock = s->wclock != NULL;
-    s->st.note = ioq_policy_note(&s->pol, s->cfg.exclusive);
-    s->st.session = s->session;
-    ma_mutex_unlock(&G.lock);
-    publish_open(s, idt, name, bus, dmin, ddef);
-    log_event(s, IOQ_EV_OPEN, ioq_clock_us(), buffer, s->exclusive, s->rate);
-    s->started = 0;
-    if (s->cfg.paused) {
-        timer_follow();
-        return;
-    }
-    r = start_device(s);
-    if (r != MA_SUCCESS) {
-        err = IOQ_ERR_OPEN;
-        os_result = r;
-        goto failed;
-    }
-    return;
-
-failed:
+    float v = 1.0f;
     if (s->evol) {
-        ioq_p_endpoint_volume_close(s->evol);
-        s->evol = NULL;
+        const float rv = ioq_p_endpoint_volume_read(s->evol);
+        v = rv < 0 ? 0.0f : rv; /* (unreadable: silent rather than loud, as service_stream) */
+    } else if (!s->on_null && !capture && s->dev.pContext->backend == ma_backend_null && s->cfg.test_volume_on) {
+        v = s->cfg.test_volume;
     }
-    if (s->wclock) {
-        ioq_p_wasapi_clock_close(s->wclock);
-        s->wclock = NULL;
-    }
+    ioq_stf(&s->vol_bits, v);
+    s->vol_cur = v; /* the first block starts at the volume */
+}
+
+/* a device opened (service thread): what it took, published */
+static void opened(ioq_stream* s, const opening* o) {
+    const int capture = s->cfg.capture;
+    s->dev_open = 1;
+    s->rate = (int)s->dev.sampleRate;
+    s->channels = (int)(capture ? s->dev.capture.channels : s->dev.playback.channels);
+    int32_t period = 0, buffer = 0, lat = 0, lat_us = 0;
+    device_latency(&s->dev, capture, &period, &buffer, &lat, &lat_us);
+    s->period = period;
+#if defined(_WIN32)
+    wasapi_output(s, o->ddef);
+#endif
+    begin_session(s);
+    ma_mutex_lock(&G.lock);
+    ioq_stream_status* st = &s->st;
+    st->state = IOQ_STREAM_RUNNING;
+    st->error = IOQ_OK;
+    st->os_result = 0;
+    copy_str(st->device_id, o->id, sizeof(st->device_id));
+    copy_str(st->device_name, o->name, sizeof(st->device_name));
+    st->rate = s->rate;
+    st->channels = s->channels;
+    st->bits = bits_of(capture ? s->dev.capture.internalFormat : s->dev.playback.internalFormat);
+    st->exclusive = s->exclusive;
+    st->period = s->period;
+    st->buffer = buffer;
+    st->stream_latency = lat;
+    st->stream_latency_us = lat_us;
+    st->period_min = o->dmin;
+    st->period_default = o->ddef;
+    st->bus = o->bus;
+    st->excl_result = o->excl_result;
+    st->clock = s->wclock != NULL;
+    st->note = ioq_policy_note(&s->pol, s->cfg.exclusive);
+    st->session = s->session;
+    ma_mutex_unlock(&G.lock);
+    log_event(s, IOQ_EV_OPEN, ioq_clock_us(), buffer, s->exclusive, s->rate);
+}
+
+static void open_failed(ioq_stream* s, int32_t err, int32_t os_result, int32_t excl_result) {
+    drop_handles(s);
     ma_mutex_lock(&G.lock);
     s->st.state = IOQ_STREAM_FAILED;
     s->st.error = err;
@@ -955,55 +933,60 @@ failed:
     log_event(s, IOQ_EV_FAILED, ioq_clock_us(), os_result, err, 0);
 }
 
+/* opens the stream's device (service thread) and starts it, unless it waits for ioq_stream_start */
+static void open_device(ioq_stream* s) {
+    opening o;
+    memset(&o, 0, sizeof(o));
+    s->exclusive = 0;
+    s->on_null = 0;
+    s->started = 0;
+    const int fake = s->cfg.fake && !s->cfg.capture;
+    ma_result r;
+    if ((fake || s->cfg.null_device) && !G.ctx_null_ok) {
+        o.err = IOQ_ERR_NO_CONTEXT; /* (never the system's device instead) */
+        r = MA_ERROR;
+    } else if (fake) {
+        r = open_fake(s, &o);
+    } else if (s->cfg.null_device) {
+        r = open_null_device(s, &o);
+    } else {
+        r = open_system(s, &o);
+    }
+    if (r == MA_SUCCESS) {
+        opened(s, &o);
+        if (s->cfg.paused) {
+            timer_follow();
+            return;
+        }
+        r = start_device(s);
+    }
+    if (r != MA_SUCCESS) open_failed(s, o.err ? o.err : IOQ_ERR_OPEN, o.err ? 0 : r, o.excl_result);
+}
+
 static void close_device(ioq_stream* s) {
-    if (s->dev_open) {
-        ioq_st(&s->closing, 1);
-        ma_device_uninit(&s->dev); /* joins its thread: no callback after this */
-        ioq_st(&s->closing, 0);
-        s->dev_open = 0;
-    }
-    if (s->wclock) {
-        ioq_p_wasapi_clock_close(s->wclock);
-        s->wclock = NULL;
-    }
-    if (s->evol) {
-        ioq_p_endpoint_volume_close(s->evol);
-        s->evol = NULL;
-    }
+    if (s->dev_open) uninit_device(s);
+    drop_handles(s);
     drain(s);
     timer_follow();
 }
 
-/* without a device: the null backend's device runs the callback in real time (keep_running) */
+/* without a device: the null backend's device runs the callback in real time (keep_running), at
+ * the rate and period the stream had; started unless the stream waits for ioq_stream_start */
 static void open_null(ioq_stream* s) {
     if (!G.ctx_null_ok) return;
-    const int rate = s->rate > 0 ? s->rate : 48000, period = s->period > 0 ? s->period : 256;
-    ioq_stream_config keep = s->cfg;
-    s->cfg.rate = rate;
-    ma_result r = init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, period);
-    s->cfg = keep;
-    if (r != MA_SUCCESS) return;
+    const int period = s->period > 0 ? s->period : 256;
+    if (init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, period, s->rate > 0 ? s->rate : 48000) != MA_SUCCESS) return;
     s->dev_open = 1;
     s->on_null = 1;
-    s->started = 1;
     s->exclusive = 0;
     s->rate = (int)s->dev.sampleRate;
     s->period = period;
-    ioq_stf(&s->vol_bits, 1.0f);
-    s->vol_cur = 1.0f;
-    memset(&s->tm, 0, sizeof(s->tm));
-    s->session++;
-    s->frames = 0;
+    begin_session(s);
     ma_mutex_lock(&G.lock);
     s->st.session = s->session;
     ma_mutex_unlock(&G.lock);
-    if (ma_device_start(&s->dev) != MA_SUCCESS) {
-        ioq_st(&s->closing, 1);
-        ma_device_uninit(&s->dev);
-        ioq_st(&s->closing, 0);
-        s->dev_open = 0;
-        s->on_null = 0;
-    }
+    if (s->cfg.paused) return;
+    if (start_device(s) != MA_SUCCESS) s->on_null = 0;
 }
 
 typedef struct {
@@ -1041,8 +1024,8 @@ static void do_close(void* arg) {
     ma_mutex_lock(&G.lock);
     for (int i = 0; i < IOQ_MAXSTREAMS; i++)
         if (G.streams[i] == s) G.streams[i] = NULL;
+    G.ev_lost += ioq_ld(&s->evq.lost); /* (ioq_events_lost never goes down) */
     ma_mutex_unlock(&G.lock);
-    timer_follow();
     free(s->scratch);
     free(s);
 }
@@ -1265,6 +1248,7 @@ static void do_start(void* arg) {
     start_req* q = (start_req*)arg;
     ioq_stream* s = q->s;
     q->rc = IOQ_OK;
+    s->cfg.paused = 0; /* started: every reopen from now on starts it too */
     if (!s->dev_open || s->started) return;
     const ma_result r = start_device(s);
     if (r == MA_SUCCESS) return;
@@ -1285,11 +1269,25 @@ IOQ_API int32_t ioq_stream_start(ioq_stream* s) {
     return q.rc;
 }
 
+typedef struct {
+    ioq_stream* s;
+    int32_t on;
+    float volume;
+} test_volume_req;
+
+/* (on the service thread: the stream's config is the service thread's) */
+static void do_test_volume(void* arg) {
+    const test_volume_req* q = (const test_volume_req*)arg;
+    ioq_stream* s = q->s;
+    s->cfg.test_volume_on = q->on ? 1 : 0;
+    s->cfg.test_volume = q->volume;
+    if (s->dev_open && !s->on_null && !s->cfg.capture && s->dev.pContext->backend == ma_backend_null) ioq_stf(&s->vol_bits, q->on ? q->volume : 1.0f);
+}
+
 IOQ_API void ioq_stream_test_volume(ioq_stream* s, int32_t on, float volume) {
-    if (!s || s->cfg.capture || s->dev.pContext == NULL || s->dev.pContext->backend != ma_backend_null || s->on_null) return;
-    s->cfg.test_volume_on = on ? 1 : 0;
-    s->cfg.test_volume = volume;
-    ioq_stf(&s->vol_bits, on ? volume : 1.0f);
+    if (!G.inited || !s) return;
+    test_volume_req q = {s, on, volume};
+    run_on_service(do_test_volume, &q);
 }
 
 IOQ_API void ioq_stream_measure(ioq_stream* s, int32_t on) {
@@ -1341,8 +1339,9 @@ IOQ_API uint32_t ioq_events_lost(void) {
     ma_mutex_lock(&G.lock);
     for (int i = 0; i < IOQ_MAXSTREAMS; i++)
         if (G.streams[i]) n += ioq_ld(&G.streams[i]->evq.lost);
+    n += G.ev_lost;
     ma_mutex_unlock(&G.lock);
-    return n + G.ev_lost;
+    return n;
 }
 
 IOQ_API int32_t ioq_mic_status(void) { return ioq_p_mic_status(); }

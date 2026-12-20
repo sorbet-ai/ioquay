@@ -17,7 +17,9 @@
  *
  * Every device operation runs on one service thread of this library (COM, Core Audio and ALSA are
  * only ever touched there); calls that open or close wait for it. Every string is UTF-8. Every
- * function is safe to call from any thread, except from inside a stream's callbacks.
+ * function is safe to call from any thread, except from inside a stream's callbacks; ioq_init and
+ * ioq_shutdown are the app's to order (not at once, and no other call of this file while either
+ * runs).
  */
 #ifndef IOQ_H
 #define IOQ_H

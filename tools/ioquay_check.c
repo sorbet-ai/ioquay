@@ -50,6 +50,6 @@ int main(int argc, char** argv) {
         ioq_shutdown();
         return 0;
     }
-    fprintf(stderr, "usage: ioquay_check --selftest | --list\n");
+    fprintf(stderr, "usage: ioquay_check --selftest | --midi | --list\n");
     return 2;
 }

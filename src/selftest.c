@@ -303,6 +303,17 @@ static void test_null_session(void) {
     ioq_stream_status_get(s, &st);
     check(st.state == IOQ_STREAM_FAILED && p->fn_calls > 3 && (p->flags & IOQ_BLOCK_NO_DEVICE), "null: keep_running runs the callback without it");
     ioq_stream_close(s);
+
+    /* opened paused and keep_running on a device that is not there: no callback until started */
+    p->fn_calls = 0;
+    c.paused = 1;
+    s = ioq_stream_open(&c, &cb);
+    ioq_sleep_ms(100);
+    const uint32_t idle = p->fn_calls;
+    const int32_t started2 = ioq_stream_start(s);
+    ioq_sleep_ms(100);
+    check(idle == 0 && started2 == IOQ_OK && p->fn_calls > 3, "null: paused and keep_running without its device: no callback until started");
+    ioq_stream_close(s);
     free(p);
     ioq_shutdown();
     check(ioq_backend() == -1, "null: shut down");
@@ -354,6 +365,18 @@ static void test_fake_session(void) {
     ioq_stream_status_get(s, &st);
     check(st.glitches == g0 && st.learned == 960 && st.note == IOQ_NOTE_BT_RAISED, "fake: and plays clean at 20 ms");
     ioq_stream_close(s);
+
+    /* the same, opened paused and started: the policy's reopen starts it again */
+    c.paused = 1;
+    s = ioq_stream_open(&c, &cb);
+    check(ioq_stream_start(s) == IOQ_OK && wait_for(s, raised, 3000), "fake: opened paused and started, the policy reopens it");
+    ioq_stream_status_get(s, &st);
+    const uint32_t cb0 = st.callbacks;
+    ioq_sleep_ms(200);
+    ioq_stream_status_get(s, &st);
+    check(st.callbacks > cb0 + 3, "fake: and it runs after the reopen");
+    ioq_stream_close(s);
+    c.paused = 0;
 
     /* every 40 ms: past twice the default period, shared */
     c.fake_wake_us = 40000;

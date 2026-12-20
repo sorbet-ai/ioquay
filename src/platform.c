@@ -58,15 +58,6 @@ static const GUID ioq_IID_IDeviceTopology = {0x2A07407E, 0x6497, 0x4A18, {0x97, 
 static const GUID ioq_IID_IMMNotificationClient = {0x7991EEC9, 0x7E89, 0x4D85, {0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0}};
 static const GUID ioq_IID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
-int64_t ioq_clock_us(void) {
-    static LARGE_INTEGER freq;
-    LARGE_INTEGER c;
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&c);
-    uint64_t f = (uint64_t)freq.QuadPart, n = (uint64_t)c.QuadPart;
-    return (int64_t)((n / f) * 1000000u + (n % f) * 1000000u / f);
-}
-
 int64_t ioq_clock_ns(void) {
     static LARGE_INTEGER freq;
     LARGE_INTEGER c;
@@ -205,7 +196,6 @@ static wchar_t* widen(const char* s) {
 }
 
 int ioq_p_output_sessions_active(const char* endpoint_id) {
-    int ci = ioq_p_com_init();
     int out = -1;
     IMMDevice* dev = NULL;
     IAudioSessionManager2* mgr = NULL;
@@ -238,7 +228,6 @@ done:
     if (mgr) IAudioSessionManager2_Release(mgr);
     if (dev) IMMDevice_Release(dev);
     free(wid);
-    ioq_p_com_done(ci);
     return out;
 }
 
@@ -329,22 +318,16 @@ int ioq_p_power_throttling_off(void) {
     return spi(GetCurrentProcess(), 4, &s, sizeof(s)) ? 1 : 0;
 }
 
-int ioq_p_ca_latency(uint32_t device_object_id, int input, int32_t* buffer_frames, int32_t* latency_frames) {
-    (void)device_object_id;
-    (void)input;
-    *buffer_frames = 0;
-    *latency_frames = 0;
-    return 0;
-}
-
-void ioq_p_wide_to_utf8(const void* wide, char* out, int size) {
+static void wide_to_utf8(const wchar_t* wide, char* out, int size) {
     if (size <= 0) return;
     out[0] = 0;
     if (!wide) return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, (const wchar_t*)wide, -1, out, size, NULL, NULL);
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, size, NULL, NULL);
     if (n <= 0) out[0] = 0;
     out[size - 1] = 0;
 }
+
+void ioq_p_id_text(const void* native_id, char* out, int size) { wide_to_utf8((const wchar_t*)native_id, out, size); }
 
 typedef struct {
     void (*fn)(void*);
@@ -374,23 +357,15 @@ void ioq_p_thread_join(ioq_thread t) {
     CloseHandle((HANDLE)t);
 }
 
-/* the USB IDs in a device instance id ("USB\VID_F055&PID_57C0\...", any case) */
-static int usb_ids_w(const wchar_t* did, int32_t* vid, int32_t* pid) {
-    const wchar_t* v = wcsstr(did, L"VID_");
-    const wchar_t* p = wcsstr(did, L"PID_");
-    if (!v || !p) return 0;
-    char a[5], b[5];
-    for (int i = 0; i < 4; i++) {
-        a[i] = (char)v[4 + i];
-        b[i] = (char)p[4 + i];
-        if (!v[4 + i] || !p[4 + i]) return 0;
-    }
-    a[4] = b[4] = 0;
+/* the USB IDs in a device instance id ("USB\VID_F055&PID_57C0\...", upper case) */
+static void usb_ids(const char* did, int32_t* vid, int32_t* pid) {
+    const char* v = strstr(did, "VID_");
+    const char* p = strstr(did, "PID_");
     int32_t x = 0, y = 0;
-    if (!hex4(a, &x) || !hex4(b, &y)) return 0;
-    *vid = x;
-    *pid = y;
-    return 1;
+    if (v && p && hex4(v + 4, &x) && hex4(p + 4, &y)) {
+        *vid = x;
+        *pid = y;
+    }
 }
 
 /* a Bluetooth endpoint by its devnode's enumerator (PKEY_Device_EnumeratorName) and the device
@@ -424,16 +399,31 @@ static int bluetooth_by_topology(const wchar_t* id, int capture) {
     }
     IMMDevice_Release(dev);
     char u[2048];
-    ioq_p_wide_to_utf8(text, u, (int)sizeof(u));
+    wide_to_utf8(text, u, (int)sizeof(u));
     return ioq_bus_from_text(u) == IOQ_BUS_BLUETOOTH;
+}
+
+/* the bus a device node's instance id names (upper case): its bus driver's (ioq_bus_from_text:
+ * BTHENUM, BTHHFENUM, BTHLEDevice / BTHLE, USB\, HDAUDIO, INTELAUDIO), else a virtual or PCI one */
+static int bus_of_node(const char* did) {
+    char t[MAX_DEVICE_ID_LEN + 2];
+    snprintf(t, sizeof(t), "|%s", did);
+    const int bus = ioq_bus_from_text(t);
+    if (bus != IOQ_BUS_UNKNOWN) return bus;
+    if (strncmp(did, "ROOT\\", 5) == 0 || strncmp(did, "SWD\\DRIVERENUM", 14) == 0) return IOQ_BUS_VIRTUAL;
+    if (strncmp(did, "PCI\\", 4) == 0) return IOQ_BUS_PCI;
+    return IOQ_BUS_UNKNOWN;
 }
 
 /* Walks up from the endpoint's device node: the first bus it hangs on says how it is connected (an
  * A2DP or hands-free endpoint under BTHENUM / BTHHFENUM, a Bluetooth LE Audio one under BTHLEDevice
- * / BTHLE, a USB DAC under USB\, onboard codecs under HDAUDIO or INTELAUDIO); USB IDs from any node
- * on the way. Where the tree says nothing, a Bluetooth endpoint is told by its topology. */
-int ioq_p_bus_w(const void* wasapi_id, int capture, int32_t* vid, int32_t* pid) {
-    const wchar_t* id = (const wchar_t*)wasapi_id;
+ * / BTHLE, a USB DAC under USB\, onboard codecs under HDAUDIO or INTELAUDIO, whose HDMI /
+ * DisplayPort function names itself in the friendly name); USB IDs from any node on the way. Where
+ * the tree says nothing, a Bluetooth endpoint is told by its topology. (On the service thread: COM
+ * is there.) */
+int ioq_p_bus(const void* native_id, const char* name, int capture, int32_t* vid, int32_t* pid) {
+    (void)name;
+    const wchar_t* id = (const wchar_t*)native_id;
     wchar_t inst[400];
     DEVINST dn;
     int bus = IOQ_BUS_UNKNOWN;
@@ -443,48 +433,22 @@ int ioq_p_bus_w(const void* wasapi_id, int capture, int32_t* vid, int32_t* pid) 
     wcscat_s(inst, 400, id);
     if (CM_Locate_DevNodeW(&dn, inst, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
         for (int depth = 0; depth < 8; depth++) {
-            wchar_t did[MAX_DEVICE_ID_LEN];
-            if (depth > 0 && CM_Get_Device_IDW(dn, did, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
-                _wcsupr_s(did, MAX_DEVICE_ID_LEN);
-                if (!*vid) usb_ids_w(did, vid, pid);
-                if (bus == IOQ_BUS_UNKNOWN) {
-                    if (wcsstr(did, L"BTHENUM") || wcsstr(did, L"BTHLEDEVICE") || wcsstr(did, L"BTHLE\\") || wcsstr(did, L"BTHHFENUM"))
-                        bus = IOQ_BUS_BLUETOOTH;
-                    else if (wcsncmp(did, L"USB\\", 4) == 0)
-                        bus = IOQ_BUS_USB;
-                    else if (wcsncmp(did, L"HDAUDIO\\", 8) == 0 || wcsncmp(did, L"INTELAUDIO\\", 11) == 0)
-                        bus = IOQ_BUS_BUILTIN; /* an onboard codec; its HDMI / DisplayPort function names itself in the friendly name */
-                    else if (wcsncmp(did, L"ROOT\\", 5) == 0 || wcsncmp(did, L"SWD\\DRIVERENUM", 14) == 0)
-                        bus = IOQ_BUS_VIRTUAL;
-                    else if (wcsncmp(did, L"PCI\\", 4) == 0)
-                        bus = IOQ_BUS_PCI;
-                }
+            wchar_t wdid[MAX_DEVICE_ID_LEN];
+            if (depth > 0 && CM_Get_Device_IDW(dn, wdid, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
+                char did[MAX_DEVICE_ID_LEN];
+                _wcsupr_s(wdid, MAX_DEVICE_ID_LEN);
+                wide_to_utf8(wdid, did, (int)sizeof(did));
+                if (!*vid) usb_ids(did, vid, pid);
+                if (bus == IOQ_BUS_UNKNOWN) bus = bus_of_node(did);
             }
             DEVINST parent;
             if (CM_Get_Parent(&parent, dn, 0) != CR_SUCCESS) break;
             dn = parent;
         }
     }
-    if (bus == IOQ_BUS_UNKNOWN || bus == IOQ_BUS_VIRTUAL) {
-        int ci = ioq_p_com_init();
-        if (bluetooth_by_topology(id, capture)) bus = IOQ_BUS_BLUETOOTH;
-        ioq_p_com_done(ci);
-    }
+    if ((bus == IOQ_BUS_UNKNOWN || bus == IOQ_BUS_VIRTUAL) && bluetooth_by_topology(id, capture)) bus = IOQ_BUS_BLUETOOTH;
     if (bus != IOQ_BUS_USB) *vid = *pid = 0; /* (a Bluetooth device's would be its radio's) */
     return bus;
-}
-
-int ioq_p_bus_uid(const char* uid, int32_t* vid, int32_t* pid) {
-    (void)uid;
-    *vid = *pid = 0;
-    return IOQ_BUS_UNKNOWN;
-}
-
-int ioq_p_bus_alsa(const char* alsa_id, const char* name, int32_t* vid, int32_t* pid) {
-    (void)alsa_id;
-    (void)name;
-    *vid = *pid = 0;
-    return IOQ_BUS_UNKNOWN;
 }
 
 /* the default output's changes: an IMMNotificationClient in C */
@@ -575,12 +539,6 @@ void ioq_p_mic_request(void) {}
 #else
 #define IOQ_MONO CLOCK_MONOTONIC
 #endif
-
-int64_t ioq_clock_us(void) {
-    struct timespec ts;
-    clock_gettime(IOQ_MONO, &ts);
-    return (int64_t)ts.tv_sec * 1000000 + (int64_t)ts.tv_nsec / 1000;
-}
 
 int64_t ioq_clock_ns(void) {
     struct timespec ts;
@@ -679,16 +637,9 @@ void ioq_p_thread_join(ioq_thread t) {
 
 uint32_t ioq_p_thread_id(void) { return (uint32_t)(uintptr_t)pthread_self(); }
 
-int ioq_p_bus_w(const void* wasapi_id, int capture, int32_t* vid, int32_t* pid) {
-    (void)wasapi_id;
-    (void)capture;
-    *vid = *pid = 0;
-    return IOQ_BUS_UNKNOWN;
-}
-
-void ioq_p_wide_to_utf8(const void* wide, char* out, int size) {
-    (void)wide;
-    if (size > 0) out[0] = 0;
+void ioq_p_id_text(const void* native_id, char* out, int size) {
+    if (size <= 0) return;
+    snprintf(out, (size_t)size, "%s", (const char*)native_id);
 }
 
 /* Core Audio's HAL IO thread is real time already (time-constraint policy); ALSA's thread runs at
@@ -761,7 +712,10 @@ static void usb_ids_model(AudioObjectID dev, const char* uid, int32_t* vid, int3
     }
 }
 
-int ioq_p_bus_uid(const char* uid, int32_t* vid, int32_t* pid) {
+int ioq_p_bus(const void* native_id, const char* name, int capture, int32_t* vid, int32_t* pid) {
+    (void)name;
+    (void)capture;
+    const char* uid = (const char*)native_id;
     *vid = *pid = 0;
     AudioObjectID dev = device_for_uid(uid);
     if (dev == kAudioObjectUnknown) return IOQ_BUS_UNKNOWN;
@@ -783,13 +737,6 @@ int ioq_p_bus_uid(const char* uid, int32_t* vid, int32_t* pid) {
         case kAudioDeviceTransportTypeAirPlay: return IOQ_BUS_VIRTUAL;
         default: return IOQ_BUS_UNKNOWN;
     }
-}
-
-int ioq_p_bus_alsa(const char* alsa_id, const char* name, int32_t* vid, int32_t* pid) {
-    (void)alsa_id;
-    (void)name;
-    *vid = *pid = 0;
-    return IOQ_BUS_UNKNOWN;
 }
 
 static UInt32 ca_u32(AudioObjectID obj, AudioObjectPropertySelector sel, AudioObjectPropertyScope scope) {
@@ -870,12 +817,6 @@ void ioq_p_mic_request(void) {
 
 #else /* Linux and other POSIX */
 
-int ioq_p_bus_uid(const char* uid, int32_t* vid, int32_t* pid) {
-    (void)uid;
-    *vid = *pid = 0;
-    return IOQ_BUS_UNKNOWN;
-}
-
 /* the card number in an ALSA name ("hw:1,0", "plughw:CARD=1,DEV=0", "front:CARD=2"): -1 none */
 static int alsa_card(const char* id) {
     const char* p = strstr(id, "CARD=");
@@ -885,7 +826,9 @@ static int alsa_card(const char* id) {
     return atoi(p);
 }
 
-int ioq_p_bus_alsa(const char* alsa_id, const char* name, int32_t* vid, int32_t* pid) {
+int ioq_p_bus(const void* native_id, const char* name, int capture, int32_t* vid, int32_t* pid) {
+    (void)capture;
+    const char* alsa_id = (const char*)native_id;
     *vid = *pid = 0;
     char low[512];
     size_t i = 0;
@@ -922,14 +865,6 @@ int ioq_p_bus_alsa(const char* alsa_id, const char* name, int32_t* vid, int32_t*
     return IOQ_BUS_UNKNOWN;
 }
 
-int ioq_p_ca_latency(uint32_t device_object_id, int input, int32_t* buffer_frames, int32_t* latency_frames) {
-    (void)device_object_id;
-    (void)input;
-    *buffer_frames = 0;
-    *latency_frames = 0;
-    return 0;
-}
-
 void* ioq_p_default_watch_start(volatile uint32_t* flags) {
     (void)flags;
     return NULL;
@@ -941,4 +876,5 @@ void ioq_p_mic_request(void) {}
 #endif
 #endif
 
+int64_t ioq_clock_us(void) { return ioq_clock_ns() / 1000; }
 uint32_t ioq_now_us32(void) { return (uint32_t)ioq_clock_us(); }

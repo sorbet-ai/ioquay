@@ -35,20 +35,22 @@ int ioq_p_rt_service_thread(void);
 int ioq_p_timer_1ms(int on);
 int ioq_p_power_throttling_off(void);
 
-/* How a device is connected (IOQ_BUS_*) and the USB device it is on (vid, pid 0 when not known).
- *   Windows: id is a WASAPI endpoint id (wide); its device tree (BTHENUM, BTHHFENUM, BTHLEDevice,
- *            USB, HDAUDIO, ...) and, for Bluetooth, the kernel streaming filter it is connected to.
- *   macOS:   a Core Audio device UID; kAudioDevicePropertyTransportType, the model UID's IDs.
- *   Linux:   an ALSA device name; the card's /proc/asound entries. */
-int ioq_p_bus_w(const void* wasapi_id, int capture, int32_t* vid, int32_t* pid);
-int ioq_p_bus_uid(const char* coreaudio_uid, int32_t* vid, int32_t* pid);
-int ioq_p_bus_alsa(const char* alsa_id, const char* name, int32_t* vid, int32_t* pid);
+/* A device's own id (native_id), as miniaudio holds it: Windows, a WASAPI endpoint id (wide);
+ * macOS, a Core Audio device UID; Linux, an ALSA device name. */
+/* the id as text (UTF-8) */
+void ioq_p_id_text(const void* native_id, char* out, int size);
+/* How the device is connected (IOQ_BUS_*) and the USB device it is on (vid, pid 0 when not known).
+ *   Windows: its device tree (BTHENUM, BTHHFENUM, BTHLEDevice, USB, HDAUDIO, ...) and, for
+ *            Bluetooth, the kernel streaming filter it is connected to.
+ *   macOS:   kAudioDevicePropertyTransportType, the model UID's IDs.
+ *   Linux:   the name, and the card's /proc/asound entries. */
+int ioq_p_bus(const void* native_id, const char* name, int capture, int32_t* vid, int32_t* pid);
 
-void ioq_p_wide_to_utf8(const void* wide, char* out, int size);
-
-/* macOS: the device's IO buffer (frames) and what Core Audio adds: device latency + the first
- * stream's latency + safety offset (frames). 0 elsewhere. */
+#if defined(__APPLE__)
+/* the device's IO buffer (frames) and what Core Audio adds: device latency + the first stream's
+ * latency + safety offset (frames) */
 int ioq_p_ca_latency(uint32_t device_object_id, int input, int32_t* buffer_frames, int32_t* latency_frames);
+#endif
 
 /* Windows: the output's IAudioClock from its IAudioClient (NULL elsewhere); read gives the play
  * position in frames at rate and its time (ioq_clock_us) */
