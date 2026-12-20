@@ -23,7 +23,7 @@ ci_init "$all" "$all" "$@"
 linux_job() { # in Docker: ci/linux.Dockerfile's image, tagged by its inputs' hash
   local image user=--user=0 # Windows: Docker Desktop's mounts take any user's files
   command -v docker > /dev/null || { echo "ci: no docker on the PATH" >&2; return 127; }
-  image="ci-$name-linux:$(cat ci/linux.Dockerfile ci/lib.sh ci/linux-setup.sh | git hash-object --stdin | cut -c1-12)"
+  image="ci-$name-linux:$(cat ci/linux.Dockerfile ci/common.sh ci/lib.sh ci/linux-setup.sh | git hash-object --stdin | cut -c1-12)"
   docker image inspect "$image" > /dev/null 2>&1 || docker build -t "$image" -f ci/linux.Dockerfile ci
   [ "$os" = windows ] || user="--user=$(id -u):$(id -g)"
   MSYS_NO_PATHCONV=1 docker run --rm --cpuset-cpus=0-3 "$user" -e JOBS -v "$(pwd -W 2> /dev/null || pwd):/src" -w /src "$image" ci/build.sh
@@ -31,6 +31,6 @@ linux_job() { # in Docker: ci/linux.Dockerfile's image, tagged by its inputs' ha
 
 ci_job build-windows windows ci/build.sh &
 ci_job build-macos mac ci/build.sh &
-ci_job build-linux here linux_job &
+ci_job build-linux linux linux_job &
 wait
 ci_summary

@@ -34,6 +34,8 @@ queue, clock) for an app's own real-time code.
     build/Release/ioquay_check --list           # this computer's devices (nothing is opened)
 
 Before pushing, run `ci/local.sh`: CI's jobs on this commit, here (Windows, a Mac over ssh, Linux in Docker).
+`ci/common.sh` and `ci/local_lib.sh` are shared with the other repositories that run their CI this
+way: this repository is their source, the others copy them at a pinned commit (`ci/common.sh`).
 
 Linux needs `libasound2-dev` (audio loads ALSA at run time; MIDI links the sequencer). Windows
 fetches Microsoft's Windows MIDI Services SDK package (pinned by its hash) at configure time for

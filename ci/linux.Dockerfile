@@ -13,5 +13,5 @@ RUN curl -fsSL -o /tmp/cmake.tgz "https://github.com/Kitware/CMake/releases/down
  && tar -xzf /tmp/cmake.tgz -C /opt \
  && ln -s /opt/cmake-${CMAKE_VERSION}-linux-x86_64/bin/* /usr/local/bin/ \
  && rm /tmp/cmake.tgz
-COPY lib.sh linux-setup.sh /ci/
+COPY common.sh lib.sh linux-setup.sh /ci/
 RUN DEBIAN_FRONTEND=noninteractive /ci/linux-setup.sh && rm -rf /var/lib/apt/lists/* /ci

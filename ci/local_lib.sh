@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Sourced by ci/local.sh: how a local run is run, the same file in every repository that has one
-# (change it in all of them, byte for byte).
+# Sourced by ci/local.sh: how a local run is run. One of the two ci/ files the repositories share,
+# with ci/common.sh, which says where they come from (ioquay's ci/) and how a copy is checked.
 #
 # A run tests the commit checked out (uncommitted changes are not in it: it says so). Every job
 # runs at once, each in a clean clone of the commit, its submodules from their URLs as on GitHub.
@@ -26,12 +26,15 @@
 #   ci_init "<jobs>" "<default jobs>" "$@"    [--fresh] [<job>...]; sets root name commit run logs
 #                                       work os ssh_cmd fresh want, and moves to the checkout
 #   ci_wants <job>                      it is asked for
-#   ci_job <job> here|windows|mac <command...> &
-#                                       here: in a slot on this machine, in the clone (its path:
-#                                       $slot); windows: the same, on Windows only; mac: on this
-#                                       Mac, else on ci.mac. A function ci_mac_stdin <job>, when
-#                                       ci/local.sh has one, gives the first lines of the Mac's
-#                                       script (secrets on ssh's stdin, never on a command line)
+#   ci_job <job> linux|windows|mac <command...> &
+#                                       the job of GitHub's runner of that OS (CI_RUNNER_OS: need
+#                                       refuses the tools that runner lacks, ci/common.sh). linux:
+#                                       in a slot on this machine, in the clone (its path: $slot),
+#                                       the command running Docker; windows: the same, on Windows
+#                                       only; mac: on this Mac, else on ci.mac. A function
+#                                       ci_mac_stdin <job>, when ci/local.sh has one, gives the first
+#                                       lines of the Mac's script (secrets on ssh's stdin, never on a
+#                                       command line)
 #   wait; ci_summary                    the table, and exit 0 when every job passed
 
 ci_init() {
@@ -166,7 +169,7 @@ ci_mac() {
     if declare -F ci_mac_stdin > /dev/null; then ci_mac_stdin "$j"; fi
     cat << 'MAC'
 set -euo pipefail
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" JOBS=4
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" JOBS=4 CI_RUNNER_OS=macos
 MAC
     declare -p name commit run fresh keep j ref
     declare -f ci_take ci_lease ci_sync
@@ -182,7 +185,7 @@ MAC
   } | "$ssh_cmd" -o BatchMode=yes "$mac" bash -s
 }
 
-# ci_job <job> here|windows|mac <command...>: see the top; run it in the background
+# ci_job <job> linux|windows|mac <command...>: see the top; run it in the background
 ci_job() {
   local j="$1" where="$2" t0 rc=0
   shift 2
@@ -194,13 +197,20 @@ ci_job() {
   # does not run one
   (
     case "$where" in
-    here) ci_here "$j" "$@" ;;
-    windows)
-      [ "$os" = windows ] || { echo "no Windows here: $j not run"; exit 77; }
+    linux)
+      export CI_RUNNER_OS=linux
       ci_here "$j" "$@"
       ;;
-    mac) ci_mac "$j" "$@" ;;
-    *) echo "ci_job: no place $where (here, windows, mac)"; exit 2 ;;
+    windows)
+      [ "$os" = windows ] || { echo "no Windows here: $j not run"; exit 77; }
+      export CI_RUNNER_OS=windows
+      ci_here "$j" "$@"
+      ;;
+    mac)
+      export CI_RUNNER_OS=macos
+      ci_mac "$j" "$@"
+      ;;
+    *) echo "ci_job: no runner $where (linux, windows, mac)"; exit 2 ;;
     esac
   ) > "$logs/$j.log" 2>&1 &
   wait $! || rc=$?
