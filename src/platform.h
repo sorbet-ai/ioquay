@@ -10,6 +10,11 @@
 
 #include <stdint.h>
 
+#include <stddef.h>
+
+/* src (UTF-8; NULL: "") into dst of cap bytes, NUL terminated, cut at a character's start */
+void ioq_p_copy(char* dst, const char* src, size_t cap);
+
 typedef void* ioq_thread;
 ioq_thread ioq_p_thread_start(void (*fn)(void*), void* arg); /* NULL on failure */
 void ioq_p_thread_join(ioq_thread t);

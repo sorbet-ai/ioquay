@@ -33,6 +33,17 @@ static int hex4(const char* s, int32_t* out) {
     return 1;
 }
 
+void ioq_p_copy(char* dst, const char* src, size_t cap) {
+    if (cap == 0) return;
+    size_t n = src ? strlen(src) : 0;
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--; /* (src[n], the first left out, continues a character) */
+    }
+    if (n) memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
 void ioq_p_alsa_stable_id(const char* alsa, int (*card_id)(int card, char* out, int size), char* out, int size) {
     int card = -1, dev = -1;
     char tail = 0, cid[64];

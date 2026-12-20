@@ -186,13 +186,6 @@ static struct {
 #endif
 } G;
 
-static void copy_str(char* dst, const char* src, size_t cap) {
-    size_t n = src ? strlen(src) : 0;
-    if (n >= cap) n = cap - 1;
-    if (n) memcpy(dst, src, n);
-    dst[n] = 0;
-}
-
 /* ======================================================================== the service thread's work */
 
 static void run_on_service(void (*fn)(void*), void* arg) {
@@ -560,7 +553,7 @@ static const void* native_id(const ma_device_id* id) {
 static void id_text(const ma_device_id* id, const char* name, char* out) {
     out[0] = 0;
     if (G.backend == IOQ_BACKEND_SYSTEM) ioq_p_id_text(native_id(id), out, 256);
-    if (!out[0]) copy_str(out, name, 256);
+    if (!out[0]) ioq_p_copy(out, name, 256);
 }
 
 static int32_t bus_of(const ma_device_id* id, const char* name, int capture, int32_t* vid, int32_t* pid) {
@@ -605,8 +598,8 @@ static void fake_endpoint(const ioq_stream* s, ioq_device* d) {
     const ioq_stream_config* c = &s->cfg;
     memset(d, 0, sizeof(*d));
     const int rate = c->rate > 0 ? c->rate : 48000;
-    copy_str(d->id, c->device[0] ? c->device : G.test_default, sizeof(d->id));
-    copy_str(d->name, d->id, sizeof(d->name));
+    ioq_p_copy(d->id, c->device[0] ? c->device : G.test_default, sizeof(d->id));
+    ioq_p_copy(d->name, d->id, sizeof(d->name));
     d->is_default = 1;
     d->bus = s->test.bus;
     d->period_min = rate * 3 / 1000;
@@ -632,7 +625,7 @@ static void do_enumerate(void* arg) {
                 ioq_device* d = capture ? &caps[nc] : &plays[np];
                 if ((capture ? nc : np) >= IOQ_MAXDEV) break;
                 memset(d, 0, sizeof(*d));
-                copy_str(d->name, list[i].name, sizeof(d->name));
+                ioq_p_copy(d->name, list[i].name, sizeof(d->name));
                 id_text(&list[i].id, list[i].name, d->id);
                 d->capture = capture;
                 d->is_default = list[i].isDefault ? 1 : 0;
@@ -821,8 +814,8 @@ typedef struct {
 static ma_result open_fake(ioq_stream* s, opening* o) {
     ioq_device fd;
     fake_endpoint(s, &fd);
-    copy_str(o->id, fd.id, sizeof(o->id));
-    copy_str(o->name, fd.name, sizeof(o->name));
+    ioq_p_copy(o->id, fd.id, sizeof(o->id));
+    ioq_p_copy(o->name, fd.name, sizeof(o->name));
     o->bus = fd.bus;
     o->dmin = fd.period_min;
     o->ddef = fd.period_default;
@@ -841,8 +834,8 @@ static ma_result init_null(ioq_stream* s, int period, int rate) {
 }
 
 static ma_result open_null_device(ioq_stream* s, opening* o) {
-    copy_str(o->id, "null", sizeof(o->id));
-    copy_str(o->name, "no audio device", sizeof(o->name));
+    ioq_p_copy(o->id, "null", sizeof(o->id));
+    ioq_p_copy(o->name, "no audio device", sizeof(o->name));
     return init_null(s, s->cfg.period, s->cfg.rate);
 }
 
@@ -911,7 +904,7 @@ static ma_result open_system(ioq_stream* s, opening* o) {
     const char* dname = capture ? s->dev.capture.name : s->dev.playback.name;
     int32_t vid, usb_pid;
     id_text(did, dname, o->id);
-    copy_str(o->name, dname, sizeof(o->name));
+    ioq_p_copy(o->name, dname, sizeof(o->name));
     o->bus = bus_of(did, dname, capture, &vid, &usb_pid);
     return MA_SUCCESS;
 }
@@ -987,8 +980,8 @@ static void opened(ioq_stream* s, const opening* o) {
     st->state = IOQ_STREAM_OPENED; /* (RUNNING once started) */
     st->error = IOQ_OK;
     st->os_result = 0;
-    copy_str(st->device_id, o->id, sizeof(st->device_id));
-    copy_str(st->device_name, o->name, sizeof(st->device_name));
+    ioq_p_copy(st->device_id, o->id, sizeof(st->device_id));
+    ioq_p_copy(st->device_name, o->name, sizeof(st->device_name));
     st->rate = s->rate;
     st->channels = s->channels;
     st->bits = bits_of(capture ? s->dev.capture.internalFormat : s->dev.playback.internalFormat);
@@ -1205,7 +1198,7 @@ static void service_stream(ioq_stream* s) {
 static void default_now(const ioq_stream* s, char* out) {
 #ifdef IOQ_TESTING
     if (s->test.fake) {
-        copy_str(out, G.test_default, 256);
+        ioq_p_copy(out, G.test_default, 256);
         return;
     }
 #endif
@@ -1336,7 +1329,7 @@ IOQ_API int32_t ioq_init(int32_t backend) {
     }
     G.backend = backend;
 #ifdef IOQ_TESTING
-    copy_str(G.test_default, IOQ_FAKE_ID, sizeof(G.test_default));
+    ioq_p_copy(G.test_default, IOQ_FAKE_ID, sizeof(G.test_default));
 #endif
     if (ma_mutex_init(&G.lock) != MA_SUCCESS) return IOQ_ERR_NO_CONTEXT;
     if (ma_mutex_init(&G.call) != MA_SUCCESS) {
@@ -1544,11 +1537,11 @@ typedef struct {
 static void do_sessions(void* arg) {
     sessions_req* q = (sessions_req*)arg;
     char id[256];
-    copy_str(id, q->device, sizeof(id));
+    ioq_p_copy(id, q->device, sizeof(id));
     /* a name: its id */
     ma_mutex_lock(&G.lock);
     for (int i = 0; i < G.nplay; i++)
-        if (strcmp(G.plays[i].name, q->device) == 0) copy_str(id, G.plays[i].id, sizeof(id));
+        if (strcmp(G.plays[i].name, q->device) == 0) ioq_p_copy(id, G.plays[i].id, sizeof(id));
     ma_mutex_unlock(&G.lock);
     q->out = G.backend == IOQ_BACKEND_SYSTEM ? ioq_p_output_sessions_active(id) : -1;
 }
@@ -1627,7 +1620,7 @@ IOQ_API void ioq_test_late_buffers(int32_t late_us, int32_t every_n, int32_t out
 }
 
 static void do_test_default(void* arg) {
-    copy_str(G.test_default, (const char*)arg, sizeof(G.test_default));
+    ioq_p_copy(G.test_default, (const char*)arg, sizeof(G.test_default));
     ioq_inc(&G.watch_gens[0]);
 }
 

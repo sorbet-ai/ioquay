@@ -91,6 +91,15 @@ static void test_packets(void) {
     check(f3 == 0 && pos == 0 && us == 0, "packets: a block no packet holds: position and time not known");
 }
 
+/* texts cut to a buffer: never inside a character (UTF-8) */
+static void test_copy(void) {
+    char a[3], b[4], c[8];
+    ioq_p_copy(a, "a\xc3\xa9", sizeof(a));        /* a, e acute (2 bytes): only a fits */
+    ioq_p_copy(b, "a\xc3\xa9", sizeof(b));        /* both fit */
+    ioq_p_copy(c, "\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac", sizeof(c)); /* three euro signs (3 bytes each): two fit */
+    check(strcmp(a, "a") == 0 && strcmp(b, "a\xc3\xa9") == 0 && strcmp(c, "\xe2\x82\xac\xe2\x82\xac") == 0, "text: cut at a character's start, never inside one");
+}
+
 static int fake_card_id(int card, char* out, int size) {
     if (card != 1) return 0;
     snprintf(out, (size_t)size, "%s", "Device");
@@ -616,6 +625,7 @@ IOQ_API int32_t ioq_selftest(char* report, int32_t report_size) {
     test_evq();
     test_packets();
     test_alsa_ids();
+    test_copy();
     test_timing();
     test_policy();
     test_uninitialised();

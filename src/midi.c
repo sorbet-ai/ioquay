@@ -184,13 +184,6 @@ static struct {
 
 static int64_t now_us(void) { return (int64_t)ioq_clock_us(); }
 
-static void copy_str(char* dst, const char* src, size_t size) {
-    size_t n = strlen(src);
-    if (n >= size) n = size - 1;
-    memcpy(dst, src, n);
-    dst[n] = 0;
-}
-
 /* the delivery in progress on this thread (ioq_midi_current) */
 #if defined(_MSC_VER)
 #  define IOQ_TLS __declspec(thread)
@@ -343,7 +336,7 @@ static void set_live(mdev* d, int live) {
 /* built without the Windows MIDI Services SDK: no MIDI 2.0 */
 int ioq_wms_init(void) { return 0; }
 void ioq_wms_shutdown(void) {}
-void ioq_wms_status(char* out, int max) { copy_str(out, "this build has no Windows MIDI Services support", (size_t)max); }
+void ioq_wms_status(char* out, int max) { ioq_p_copy(out, "this build has no Windows MIDI Services support", (size_t)max); }
 int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
     (void)out;
     (void)max;
@@ -420,13 +413,13 @@ static int os_enumerate(osdev* out, int max) {
         if (midiInGetDevCapsW(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR) continue;
         char name[256];
         int w = WideCharToMultiByte(CP_UTF8, 0, caps.szPname, -1, name, (int)sizeof(name), NULL, NULL);
-        if (w <= 0) copy_str(name, "MIDI input", sizeof(name));
+        if (w <= 0) ioq_p_copy(name, "MIDI input", sizeof(name));
         /* the name, then "#2", "#3" for the same name again, in enumeration order */
         int dup = 1;
         for (int j = 0; j < k; j++)
             if (strcmp(out[j].name, name) == 0) dup++;
-        copy_str(out[k].name, name, sizeof(out[k].name));
-        if (dup == 1) copy_str(out[k].id, name, sizeof(out[k].id));
+        ioq_p_copy(out[k].name, name, sizeof(out[k].name));
+        if (dup == 1) ioq_p_copy(out[k].id, name, sizeof(out[k].id));
         else snprintf(out[k].id, sizeof(out[k].id), "%s#%d", name, dup);
         /* the key: the device interface, and the port's place among its ports (in index order) */
         char path[240];
@@ -452,9 +445,9 @@ static int os_enumerate(osdev* out, int max) {
     static ioq_wms_endpoint e[IOQ_MIDI_MAX];
     const int n2 = ioq_wms_enumerate(e, max - k);
     for (int i = 0; i < n2 && k < max; i++) {
-        copy_str(out[k].id, e[i].id, sizeof(out[k].id));
-        copy_str(out[k].key, e[i].id, sizeof(out[k].key));
-        copy_str(out[k].name, e[i].name, sizeof(out[k].name));
+        ioq_p_copy(out[k].id, e[i].id, sizeof(out[k].id));
+        ioq_p_copy(out[k].key, e[i].id, sizeof(out[k].key));
+        ioq_p_copy(out[k].name, e[i].name, sizeof(out[k].name));
         out[k].protocol = 2;
         out[k].wms = 1;
         out[k].index = 0;
@@ -462,8 +455,8 @@ static int os_enumerate(osdev* out, int max) {
         for (int j = 0; j < e[i].midi1_count; j++) {
             for (int w = 0; w < nwinmm; w++) {
                 if (ioq_wms_port_is(&e[i], j, out[w].index, out[w].name)) {
-                    copy_str(out[w].link, e[i].id, sizeof(out[w].link));
-                    copy_str(out[k].link, e[i].id, sizeof(out[k].link));
+                    ioq_p_copy(out[w].link, e[i].id, sizeof(out[w].link));
+                    ioq_p_copy(out[k].link, e[i].id, sizeof(out[k].link));
                 }
             }
         }
@@ -476,7 +469,7 @@ static void os_take(mdev* d, const osdev* o) {
     d->index = o->index;
     d->wms = o->wms;
     d->protocol = o->protocol;
-    copy_str(d->link, o->link, sizeof(d->link));
+    ioq_p_copy(d->link, o->link, sizeof(d->link));
 }
 
 static int32_t os_open(mdev* d, int slot) {
@@ -676,9 +669,9 @@ static int os_enumerate(osdev* out, int max) {
             cfstr_utf8(nm, out[k].name, (int)sizeof(out[k].name));
             CFRelease(nm);
         }
-        if (!out[k].name[0]) copy_str(out[k].name, "MIDI source", sizeof(out[k].name));
+        if (!out[k].name[0]) ioq_p_copy(out[k].name, "MIDI source", sizeof(out[k].name));
         snprintf(out[k].id, sizeof(out[k].id), "%d", (int)uid);
-        copy_str(out[k].key, out[k].id, sizeof(out[k].key));
+        ioq_p_copy(out[k].key, out[k].id, sizeof(out[k].key));
         out[k].src = e;
         SInt32 proto = 0;
         out[k].protocol = MIDIObjectGetIntegerProperty(e, kMIDIPropertyProtocolID, &proto) == noErr && proto == kMIDIProtocol_2_0 ? 2 : 1;
@@ -697,7 +690,7 @@ static int os_enumerate(osdev* out, int max) {
 static void os_take(mdev* d, const osdev* o) {
     d->src = o->src;
     d->protocol = o->protocol;
-    copy_str(d->link, o->link, sizeof(d->link));
+    ioq_p_copy(d->link, o->link, sizeof(d->link));
 }
 
 static int32_t os_open(mdev* d, int slot) {
@@ -842,8 +835,8 @@ static int os_enumerate(osdev* out, int max) {
             int dup = 1;
             for (int j = 0; j < k; j++)
                 if (strcmp(out[j].name, name) == 0) dup++;
-            copy_str(out[k].name, name, sizeof(out[k].name));
-            if (dup == 1) copy_str(out[k].id, name, sizeof(out[k].id));
+            ioq_p_copy(out[k].name, name, sizeof(out[k].name));
+            if (dup == 1) ioq_p_copy(out[k].id, name, sizeof(out[k].id));
             else snprintf(out[k].id, sizeof(out[k].id), "%s %d", name, dup);
             out[k].protocol = 1;
             out[k].link[0] = 0;
@@ -860,7 +853,7 @@ static void os_take(mdev* d, const osdev* o) {
     d->protocol = o->protocol;
     d->client = o->client;
     d->port = o->port;
-    copy_str(d->link, o->link, sizeof(d->link));
+    ioq_p_copy(d->link, o->link, sizeof(d->link));
 }
 
 static int32_t os_open(mdev* d, int slot) {
@@ -885,7 +878,7 @@ static int os_enumerate(osdev* out, int max) {
 }
 static void os_take(mdev* d, const osdev* o) {
     d->protocol = o->protocol;
-    copy_str(d->link, o->link, sizeof(d->link));
+    ioq_p_copy(d->link, o->link, sizeof(d->link));
 }
 static int32_t os_open(mdev* d, int slot) {
     (void)d;
@@ -931,7 +924,7 @@ static int sys_enumerate(osdev* out, int max) {
 /* a slot bound to a port of the enumeration (its system handles, its key) */
 static void sys_take(mdev* d, const osdev* o) {
     os_take(d, o);
-    copy_str(d->key, o->key, sizeof(d->key));
+    ioq_p_copy(d->key, o->key, sizeof(d->key));
 #ifdef IOQ_TESTING
     d->fake = o->fake;
 #endif
@@ -981,7 +974,7 @@ static int alloc_slot(const char* id) {
     d->session = session;
     ulk(&g_deliver);
     d->used = 1;
-    copy_str(d->id, id, sizeof(d->id));
+    ioq_p_copy(d->id, id, sizeof(d->id));
     return best;
 }
 
@@ -1040,7 +1033,7 @@ static int refresh_locked(void) {
             if (s >= 0 && kept[s]) {
                 /* its id is an open input's, kept with its own port: this port takes a freed id */
                 if (next_spare >= nspare) continue;
-                copy_str(M.os[j].id, M.os[spare[next_spare++]].id, sizeof(M.os[j].id));
+                ioq_p_copy(M.os[j].id, M.os[spare[next_spare++]].id, sizeof(M.os[j].id));
                 s = find(M.os[j].id);
             }
         }
@@ -1053,14 +1046,14 @@ static int refresh_locked(void) {
             d->gone = 1;
         }
         if (strcmp(d->name, M.os[j].name) != 0) {
-            copy_str(d->name, M.os[j].name, sizeof(d->name));
+            ioq_p_copy(d->name, M.os[j].name, sizeof(d->name));
             changed = 1;
         }
         d->present = 1;
         d->seen = M.refreshes;
         if (!d->open) sys_take(d, &M.os[j]);
         if (strcmp(d->link, M.os[j].link) != 0) {
-            copy_str(d->link, M.os[j].link, sizeof(d->link));
+            ioq_p_copy(d->link, M.os[j].link, sizeof(d->link));
             changed = 1;
         }
         order[k++] = s;
@@ -1103,7 +1096,7 @@ IOQ_API int32_t ioq_midi_init(const char* client_name) {
     lk(&g_table);
     int32_t r = IOQ_OK;
     if (!M.inited) {
-        if (client_name && client_name[0]) copy_str(g_client, client_name, sizeof(g_client));
+        if (client_name && client_name[0]) ioq_p_copy(g_client, client_name, sizeof(g_client));
         r = os_init();
         if (r == IOQ_OK) {
             M.inited = 1;
@@ -1157,8 +1150,8 @@ IOQ_API int32_t ioq_midi_get(int32_t i, ioq_midi_device* out) {
     const int s = M.order[i];
     const mdev* d = &M.dev[s];
     memset(out, 0, sizeof(*out));
-    copy_str(out->name, d->name[0] ? d->name : d->id, sizeof(out->name));
-    copy_str(out->id, d->id, sizeof(out->id));
+    ioq_p_copy(out->name, d->name[0] ? d->name : d->id, sizeof(out->name));
+    ioq_p_copy(out->id, d->id, sizeof(out->id));
     out->open = d->open;
     out->error = d->error;
     out->slot = s;
@@ -1166,7 +1159,7 @@ IOQ_API int32_t ioq_midi_get(int32_t i, ioq_midi_device* out) {
     out->is_virtual = d->is_virtual;
     out->os_error = d->os_error;
     out->protocol = d->protocol ? d->protocol : 1;
-    copy_str(out->link, d->link, sizeof(out->link));
+    ioq_p_copy(out->link, d->link, sizeof(out->link));
     lk(&g_deliver);
     out->messages = d->messages;
     out->last_us = d->last_us;
@@ -1277,7 +1270,7 @@ static int inject_slot(const char* id, int protocol) {
         d->present = 1;
         d->open = 1;
         d->protocol = protocol;
-        copy_str(d->name, id, sizeof(d->name));
+        ioq_p_copy(d->name, id, sizeof(d->name));
         set_live(d, 1);
         refresh_locked(); /* lists it: the generation goes up */
     }
@@ -1310,7 +1303,7 @@ IOQ_API int32_t ioq_midi2_status(char* out, int32_t max) {
     if (!out || max <= 0) return IOQ_ERR_BAD_ARG;
 #if defined(_WIN32)
     if (ioq_midi_internal_inited()) ioq_wms_status(out, max);
-    else copy_str(out, "not started", (size_t)max);
+    else ioq_p_copy(out, "not started", (size_t)max);
 #else
     out[0] = 0;
 #endif
@@ -1425,9 +1418,9 @@ IOQ_API void ioq_test_midi_system(const ioq_test_midi_port* ports, int32_t n) {
     for (int i = 0; i < n && i < IOQ_MIDI_MAX && ports; i++) {
         osdev* o = &T.os[T.n++];
         memset(o, 0, sizeof(*o));
-        copy_str(o->id, ports[i].id, sizeof(o->id));
-        copy_str(o->name, ports[i].name, sizeof(o->name));
-        copy_str(o->key, ports[i].key, sizeof(o->key));
+        ioq_p_copy(o->id, ports[i].id, sizeof(o->id));
+        ioq_p_copy(o->name, ports[i].name, sizeof(o->name));
+        ioq_p_copy(o->key, ports[i].key, sizeof(o->key));
         o->protocol = 1;
         o->fake = 1;
     }

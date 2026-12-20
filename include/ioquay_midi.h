@@ -100,8 +100,9 @@ IOQ_API int32_t ioq_midi_sizeof_device(void);
 IOQ_API int32_t ioq_midi_sizeof_event(void);
 
 /* Sets up the system's MIDI (macOS: the client, its input ports and their run-loop thread;
- * Windows: Windows MIDI Services where it runs; Linux: the sequencer client) under the app's name,
- * and enumerates once. Opens nothing. Idempotent: IOQ_OK when already initialised, or
+ * Windows: Windows MIDI Services where it runs; Linux: the sequencer client) under the app's name
+ * (63 bytes at most, cut at a character; the first init's name stays for the process on macOS,
+ * whose client lives that long), and enumerates once. Opens nothing. Idempotent: IOQ_OK when already initialised, or
  * IOQ_ERR_MIDI_SYSTEM. Independent of ioq_init (the audio). */
 IOQ_API int32_t ioq_midi_init(const char* client_name);
 
