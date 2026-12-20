@@ -215,6 +215,16 @@ static ioq_stream_config out_config(int period, int exclusive) {
     return c;
 }
 
+/* before ioq_init: every call says so; an unknown backend is refused */
+static void test_uninitialised(void) {
+    ioq_device d;
+    ioq_stream_status st;
+    check(ioq_init(2) == IOQ_ERR_BAD_ARG && ioq_init(-1) == IOQ_ERR_BAD_ARG && ioq_backend() == -1, "init: an unknown backend is refused (no audio opened)");
+    check(ioq_device_get(0, 0, &d) == IOQ_ERR_NOT_INITIALISED && ioq_stream_status_get((ioq_stream*)&d, &st) == IOQ_ERR_NOT_INITIALISED &&
+              ioq_stream_start((ioq_stream*)&d) == IOQ_ERR_NOT_INITIALISED && ioq_device_count(0) == 0 && ioq_enumerate() == 0,
+          "before ioq_init: IOQ_ERR_NOT_INITIALISED, no devices");
+}
+
 static void test_null_session(void) {
     check(ioq_init(IOQ_BACKEND_NULL) == IOQ_OK && ioq_backend() == IOQ_BACKEND_NULL, "null: init");
     check(ioq_enumerate() > 0 && ioq_device_count(0) >= 1 && ioq_device_count(1) >= 1, "null: its devices are listed");
@@ -569,6 +579,7 @@ IOQ_API int32_t ioq_selftest(char* report, int32_t report_size) {
     test_packets();
     test_timing();
     test_policy();
+    test_uninitialised();
     test_null_session();
     test_fake_session();
     say("%d failure%s", g_fail, g_fail == 1 ? "" : "s");

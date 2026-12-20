@@ -51,7 +51,7 @@ extern "C" {
 #define IOQ_ERR_PERMISSION -5    /* macOS: audio input is not allowed for this app */
 #define IOQ_ERR_LOST -6          /* the device went away while running */
 #define IOQ_ERR_BAD_ARG -10
-#define IOQ_ERR_NOT_INITIALISED -11
+#define IOQ_ERR_NOT_INITIALISED -11 /* before ioq_init (or after ioq_shutdown) */
 
 /* how a device is connected (ioq_device.bus) */
 #define IOQ_BUS_UNKNOWN 0
@@ -84,8 +84,9 @@ IOQ_API int32_t ioq_api_version(void);
 IOQ_API const char* ioq_miniaudio_version(void);
 IOQ_API int32_t ioq_sizeof(int32_t which); /* 0 ioq_device, 1 ioq_stream_config, 2 ioq_block, 3 ioq_stream_status, 4 ioq_event */
 
-/* Starts the service thread and the audio system (IOQ_BACKEND_*). Opens no device. IOQ_OK, or
- * IOQ_ERR_NO_CONTEXT. Again while initialised: IOQ_OK (the backend stays). */
+/* Starts the service thread and the audio system (IOQ_BACKEND_*). Opens no device. IOQ_OK,
+ * IOQ_ERR_NO_CONTEXT, or IOQ_ERR_BAD_ARG (no such backend). Again while initialised: IOQ_OK (the
+ * backend stays). Before it, the calls below answer IOQ_ERR_NOT_INITIALISED (NULL, 0: none). */
 IOQ_API int32_t ioq_init(int32_t backend);
 /* Closes every stream, stops the service thread. */
 IOQ_API void ioq_shutdown(void);
@@ -94,7 +95,7 @@ IOQ_API int32_t ioq_backend(void); /* -1 when not initialised */
 /* A fresh device list (on the service thread; returns when it is there). Returns its generation. */
 IOQ_API uint32_t ioq_enumerate(void);
 IOQ_API int32_t ioq_device_count(int32_t capture);
-IOQ_API int32_t ioq_device_get(int32_t capture, int32_t i, ioq_device* out); /* IOQ_OK or IOQ_ERR_BAD_ARG */
+IOQ_API int32_t ioq_device_get(int32_t capture, int32_t i, ioq_device* out); /* IOQ_OK, IOQ_ERR_BAD_ARG, IOQ_ERR_NOT_INITIALISED */
 /* 1: the system's default output changed since the last call (a stream on "" follows it itself) */
 IOQ_API int32_t ioq_default_changed(void);
 /* 1: a device came or went since the last call (Windows, macOS; enumerate again to see which) */
@@ -231,7 +232,7 @@ typedef struct ioq_stream_status {
     uint32_t reserved[3];
 } ioq_stream_status;
 
-IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out); /* IOQ_OK or IOQ_ERR_BAD_ARG */
+IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out); /* IOQ_OK, IOQ_ERR_BAD_ARG, IOQ_ERR_NOT_INITIALISED */
 
 /* ---------------------------------------------------------------- events */
 

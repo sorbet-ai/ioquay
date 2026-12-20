@@ -1293,9 +1293,10 @@ IOQ_API int32_t ioq_sizeof(int32_t which) {
 }
 
 IOQ_API int32_t ioq_init(int32_t backend) {
+    if (backend != IOQ_BACKEND_SYSTEM && backend != IOQ_BACKEND_NULL) return IOQ_ERR_BAD_ARG;
     if (G.inited) return IOQ_OK;
     memset(&G, 0, sizeof(G));
-    G.backend = backend == IOQ_BACKEND_NULL ? IOQ_BACKEND_NULL : IOQ_BACKEND_SYSTEM;
+    G.backend = backend;
 #ifdef IOQ_TESTING
     copy_str(G.test_default, IOQ_FAKE_ID, sizeof(G.test_default));
 #endif
@@ -1353,7 +1354,8 @@ IOQ_API int32_t ioq_device_count(int32_t capture) {
 }
 
 IOQ_API int32_t ioq_device_get(int32_t capture, int32_t i, ioq_device* out) {
-    if (!G.inited || !out) return IOQ_ERR_BAD_ARG;
+    if (!G.inited) return IOQ_ERR_NOT_INITIALISED;
+    if (!out) return IOQ_ERR_BAD_ARG;
     ma_mutex_lock(&G.lock);
     const int n = capture ? G.ncap : G.nplay;
     int32_t rc = IOQ_ERR_BAD_ARG;
@@ -1422,7 +1424,8 @@ static void do_start(void* arg) {
 }
 
 IOQ_API int32_t ioq_stream_start(ioq_stream* s) {
-    if (!G.inited || !s) return IOQ_ERR_BAD_ARG;
+    if (!G.inited) return IOQ_ERR_NOT_INITIALISED;
+    if (!s) return IOQ_ERR_BAD_ARG;
     start_req q = {s, IOQ_OK};
     run_on_service(do_start, &q);
     return q.rc;
@@ -1435,7 +1438,8 @@ IOQ_API void ioq_stream_measure(ioq_stream* s, int32_t on) {
 IOQ_API int32_t ioq_stream_number(ioq_stream* s) { return s ? s->number : 0; }
 
 IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out) {
-    if (!G.inited || !s || !out) return IOQ_ERR_BAD_ARG;
+    if (!G.inited) return IOQ_ERR_NOT_INITIALISED;
+    if (!s || !out) return IOQ_ERR_BAD_ARG;
     ma_mutex_lock(&G.lock);
     *out = s->st;
     ma_mutex_unlock(&G.lock);
