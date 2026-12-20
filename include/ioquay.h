@@ -130,8 +130,9 @@ typedef struct ioq_block {
     int64_t host_ns;          /* the callback's start, ioq_clock_ns */
     int64_t frame;            /* the stream's frames before this buffer (0 at each open) */
     int64_t dev_pos, dev_us;  /* output: the device plays frame dev_pos at dev_us (IAudioClock every 8th
-                                 callback, Core Audio's presentation time); input: this buffer's device
-                                 position and capture time. dev_us 0: not known */
+                                 callback, Core Audio's presentation time); input: the device position
+                                 and capture time of this buffer's first frame (from the device's packet
+                                 that holds it). dev_us 0: not known (and always on Linux) */
     int32_t frames;
     int32_t channels;
     int32_t rate;
@@ -140,8 +141,9 @@ typedef struct ioq_block {
     int32_t reserved;
 } ioq_block;
 
-#define IOQ_BLOCK_DISCONTINUITY 1 /* input: the system flagged a gap before this buffer */
-#define IOQ_BLOCK_TIME_ERROR 2    /* input: dev_us is unreliable */
+#define IOQ_BLOCK_DISCONTINUITY 1 /* input: the system flagged a gap before a packet that begins in this buffer
+                                     (never the session's first packet: nothing is before it) */
+#define IOQ_BLOCK_TIME_ERROR 2    /* input: the time of a packet that begins in this buffer is unreliable */
 #define IOQ_BLOCK_NO_DEVICE 4     /* the device failed: the callback runs on the library's clock (keep_running) */
 
 /* An output fills `data` (interleaved float, frames x channels); an input reads it. */
@@ -149,8 +151,9 @@ typedef void (*ioq_fn)(void* user, float* data, const ioq_block* b);
 /* An output's samples after the library's own last stage (the exclusive volume, the fade), before
  * the conversion to the device's format: exactly what the device gets. */
 typedef void (*ioq_post_fn)(void* user, const float* data, const ioq_block* b);
-/* An input's buffers as the device hands them over, before they are split into callbacks: their
- * size, IOQ_BLOCK_* flags, device position and capture time (0: not reported). */
+/* An input's buffers as the device hands them over (its packets), before they are split into
+ * callbacks: their size, IOQ_BLOCK_* flags, device position and capture time (0: not reported).
+ * Windows and macOS; Linux (ALSA) reports none: it is never called there. */
 typedef void (*ioq_packet_fn)(void* user, int32_t frames, int32_t flags, int64_t dev_pos, int64_t dev_us);
 
 typedef struct ioq_callbacks {
@@ -220,7 +223,7 @@ typedef struct ioq_stream_status {
     int32_t clock;           /* 1: the output reports where it plays (dev_pos / dev_us) */
     int32_t rt;              /* IOQ_RT_* of the device thread */
     uint32_t callbacks, glitches, late, slow, stalls, failures, recoveries;
-    uint32_t discontinuities; /* input: buffers the system flagged (after the first) */
+    uint32_t discontinuities; /* input: packets the system flagged (IOQ_BLOCK_DISCONTINUITY) */
     uint32_t nominal_us, max_gap_us, recent_gap_us, burst, burst_max; /* burst timing (ioq_timing) */
     float ahead;             /* output: frames from what plays to a callback's first frame (smoothed; 0 unknown) */
     int32_t session;

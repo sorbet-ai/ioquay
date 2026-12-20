@@ -26,6 +26,7 @@
  */
 #include "ioquay.h"
 #include "ioquay_util.h"
+#include "packets.h"
 #include "platform.h"
 #include "policy.h"
 #ifdef IOQ_TESTING
@@ -111,10 +112,9 @@ struct ioq_stream {
     int64_t storm[4];
     uint32_t storm_n;
     int64_t last_reopen_ns;
-    int64_t pkt_pos, pkt_us; /* input: the last packet's device position and time */
-    int32_t pkt_flags;
-    int64_t pkt_frames;
-    int64_t play_host_us;    /* macOS output: when this buffer is presented (the hook, same thread) */
+    ioq_pktq pkts;           /* input: the packets the device handed over, for the blocks they hold */
+    int64_t play_pos, play_host_us; /* macOS output: the frame that starts the render in progress, when
+                                       it is presented (the hook, same thread) */
     uint32_t clock_n;
     double ahead_s;
     uint32_t ahead_n;
@@ -367,13 +367,12 @@ static void cap_packet_hook(struct ma_device* dv, uint32_t n, uint32_t flags, ui
 #else
     (void)flags;
 #endif
-    /* the first buffer after a start is flagged as a matter of course */
-    if ((f & IOQ_BLOCK_DISCONTINUITY) && s->pkt_frames > 0) ioq_inc(&s->discont);
-    s->pkt_pos = (int64_t)pos;
-    s->pkt_us = t && !(f & IOQ_BLOCK_TIME_ERROR) ? (int64_t)ioq_p_device_time_us(t) : 0;
-    s->pkt_flags = f;
-    if (s->cb.packet) s->cb.packet(s->cb.user, (int32_t)n, f, s->pkt_pos, s->pkt_us);
-    s->pkt_frames += n;
+    /* the first packet of a session is flagged as a matter of course (there is nothing before it) */
+    if (s->pkts.next == 0) f &= ~IOQ_BLOCK_DISCONTINUITY;
+    if (f & IOQ_BLOCK_DISCONTINUITY) ioq_inc(&s->discont);
+    const int64_t us = t && !(f & IOQ_BLOCK_TIME_ERROR) ? (int64_t)ioq_p_device_time_us(t) : 0;
+    ioq_pktq_push(&s->pkts, (int32_t)n, f, (int64_t)pos, us);
+    if (s->cb.packet) s->cb.packet(s->cb.user, (int32_t)n, f, (int64_t)pos, us);
 }
 
 /* the playback thread (Core Audio): when the buffer about to be rendered is presented */
@@ -381,6 +380,8 @@ static void play_time_hook(struct ma_device* dv, uint32_t n, uint64_t t) {
     (void)n;
     ioq_stream* s = stream_of(dv);
     if (!s || s->cfg.capture) return;
+    /* (the render's callbacks follow: with fixed periods, several of them) */
+    s->play_pos = s->frames;
     s->play_host_us = t ? (int64_t)ioq_p_device_time_us(t) : 0;
 }
 
@@ -401,15 +402,17 @@ static void capture_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     memset(&b, 0, sizeof(b));
     b.host_ns = t0;
     b.frame = s->frames;
-    b.dev_pos = s->pkt_pos;
-    b.dev_us = s->pkt_us;
     b.frames = (int32_t)n;
     b.channels = ch;
     b.rate = (int32_t)d->sampleRate;
-    b.flags = s->pkt_flags | (s->on_null ? IOQ_BLOCK_NO_DEVICE : 0);
+    /* the packets count the device's frames: the block in those (miniaudio resamples when the rate
+       asked is not the device's) */
+    const int64_t dev_rate = d->capture.internalSampleRate ? (int64_t)d->capture.internalSampleRate : (int64_t)d->sampleRate;
+    const int64_t first = dev_rate == (int64_t)d->sampleRate ? s->frames : s->frames * dev_rate / d->sampleRate;
+    const int32_t dn = dev_rate == (int64_t)d->sampleRate ? (int32_t)n : (int32_t)((s->frames + n) * dev_rate / d->sampleRate - first);
+    b.flags = ioq_pktq_take(&s->pkts, first, dn, (int32_t)dev_rate, &b.dev_pos, &b.dev_us) | (s->on_null ? IOQ_BLOCK_NO_DEVICE : 0);
     b.session = s->session;
     if (x) s->cb.fn(s->cb.user, x, &b);
-    s->pkt_flags = 0;
     s->frames += n;
     ioq_inc(&s->callbacks);
     account(s, d, n, t0);
@@ -424,7 +427,7 @@ static void where_it_plays(ioq_stream* s, int64_t t0_ns, ioq_block* b) {
 #if defined(_WIN32)
     if (!(s->wclock && ioq_p_wasapi_clock_read(s->wclock, s->rate, &pos, &tus))) tus = 0;
 #elif defined(__APPLE__)
-    pos = s->frames; /* this buffer's first frame is presented at its time stamp */
+    pos = s->play_pos; /* the render's first frame is presented at its time stamp */
     tus = s->play_host_us;
 #endif
     if (!tus) return;
@@ -915,9 +918,8 @@ static void begin_session(ioq_stream* s) {
     s->tm.preroll = !capture;
     s->frames = 0;
     s->session++;
-    s->pkt_pos = s->pkt_us = s->pkt_frames = 0;
-    s->pkt_flags = 0;
-    s->play_host_us = 0;
+    ioq_pktq_reset(&s->pkts);
+    s->play_pos = s->play_host_us = 0;
     s->clock_n = 0;
     s->ahead_s = 0;
     s->ahead_n = 0;

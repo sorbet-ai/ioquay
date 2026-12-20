@@ -7,6 +7,7 @@
 #include "ioquay_test.h"
 #include "ioquay_util.h"
 #include "midi_internal.h"
+#include "packets.h"
 #include "policy.h"
 
 #include <math.h>
@@ -65,6 +66,25 @@ static void test_evq(void) {
         n++;
     }
     check(n == IOQ_EVQ && inorder && q.lost == 5, "event queue: holds 64 in order, counts the rest lost");
+}
+
+/* ten 1 ms packets in one read (WASAPI shared), the 4th after a gap; blocks of 256 frames */
+static void test_packets(void) {
+    ioq_pktq q;
+    ioq_pktq_reset(&q);
+    for (int i = 0; i < 10; i++) ioq_pktq_push(&q, 48, i == 3 ? IOQ_BLOCK_DISCONTINUITY : 0, 1000 + 48 * i, 5000 + 1000 * i);
+    int64_t pos, us;
+    const int32_t f0 = ioq_pktq_take(&q, 0, 256, 48000, &pos, &us);
+    check(f0 == IOQ_BLOCK_DISCONTINUITY && pos == 1000 && us == 5000, "packets: a block's position and time are its first frame's; a gap in it is flagged");
+    const int32_t f1 = ioq_pktq_take(&q, 256, 256, 48000, &pos, &us);
+    /* frame 256 is the 16th of packet 5 (frames 240..287) */
+    check(f1 == 0 && pos == 1000 + 256 && us == 10000 + 16 * 1000000 / 48000, "packets: a block that starts inside a packet: its frame's position, the time to the frame, no flag again");
+    ioq_pktq_push(&q, 48, IOQ_BLOCK_DISCONTINUITY, 1480, 15000); /* frames 480..527 */
+    const int32_t f2 = ioq_pktq_take(&q, 512, 256, 48000, &pos, &us);
+    check(f2 == IOQ_BLOCK_DISCONTINUITY && pos == 1480 + 32 && us == 15000 + 32 * 1000000 / 48000,
+          "packets: a packet that began in the block before and holds this one's first frame: its flag given once, here");
+    const int32_t f3 = ioq_pktq_take(&q, 768, 256, 48000, &pos, &us);
+    check(f3 == 0 && pos == 0 && us == 0, "packets: a block no packet holds: position and time not known");
 }
 
 static void test_timing(void) {
@@ -544,6 +564,7 @@ IOQ_API int32_t ioq_selftest(char* report, int32_t report_size) {
     }
     test_ring();
     test_evq();
+    test_packets();
     test_timing();
     test_policy();
     test_null_session();
