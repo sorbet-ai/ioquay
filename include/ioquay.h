@@ -90,11 +90,12 @@ IOQ_API int32_t ioq_sizeof(int32_t which); /* 0 ioq_device, 1 ioq_stream_config,
  * IOQ_ERR_NO_CONTEXT, or IOQ_ERR_BAD_ARG (no such backend). Again while initialised: IOQ_OK (the
  * backend stays). Before it, the calls below answer IOQ_ERR_NOT_INITIALISED (NULL, 0: none). */
 IOQ_API int32_t ioq_init(int32_t backend);
-/* Closes every stream, stops the service thread. */
+/* Closes every stream (every ioq_stream* is invalid after it), stops the service thread. */
 IOQ_API void ioq_shutdown(void);
 IOQ_API int32_t ioq_backend(void); /* -1 when not initialised */
 
-/* A fresh device list (on the service thread; returns when it is there). Returns its generation. */
+/* A fresh device list (on the service thread; returns when it is there). Returns its generation,
+ * bumped when the list changed (it carries over ioq_shutdown and ioq_init). */
 IOQ_API uint32_t ioq_enumerate(void);
 IOQ_API int32_t ioq_device_count(int32_t capture);
 IOQ_API int32_t ioq_device_get(int32_t capture, int32_t i, ioq_device* out); /* IOQ_OK, IOQ_ERR_BAD_ARG, IOQ_ERR_NOT_INITIALISED */
@@ -261,7 +262,9 @@ typedef struct ioq_event {
     int32_t reserved;
 } ioq_event;
 
-/* Up to max events newer than after_seq, oldest first; returns how many. The last 512 are kept. */
+/* Up to max events newer than after_seq, oldest first; returns how many. The last 512 are kept.
+ * The numbering goes on across ioq_shutdown and ioq_init (a cursor stays valid; the log starts
+ * empty), as do the streams' numbers. */
 IOQ_API int32_t ioq_events(uint32_t after_seq, ioq_event* out, int32_t max);
 IOQ_API uint32_t ioq_events_lost(void);
 IOQ_API int32_t ioq_stream_number(ioq_stream* s);

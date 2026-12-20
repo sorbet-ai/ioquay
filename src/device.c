@@ -648,11 +648,15 @@ static void do_enumerate(void* arg) {
         }
     }
     ma_mutex_lock(&G.lock);
-    memcpy(G.caps, caps, sizeof(ioq_device) * (size_t)nc);
-    memcpy(G.plays, plays, sizeof(ioq_device) * (size_t)np);
-    G.ncap = nc;
-    G.nplay = np;
-    G.devices_gen++;
+    const int same = nc == G.ncap && np == G.nplay && memcmp(G.caps, caps, sizeof(ioq_device) * (size_t)nc) == 0 &&
+                     memcmp(G.plays, plays, sizeof(ioq_device) * (size_t)np) == 0;
+    if (!same) {
+        memcpy(G.caps, caps, sizeof(ioq_device) * (size_t)nc);
+        memcpy(G.plays, plays, sizeof(ioq_device) * (size_t)np);
+        G.ncap = nc;
+        G.nplay = np;
+        G.devices_gen++;
+    }
     ma_mutex_unlock(&G.lock);
 }
 
@@ -1306,10 +1310,30 @@ IOQ_API int32_t ioq_sizeof(int32_t which) {
     }
 }
 
+/* what carries over a shutdown and an init: the event log's numbering (a cursor stays valid), the
+ * streams' numbers, the device list and its generation, the events lost */
+static struct {
+    uint32_t ev_seq, ev_lost, devices_gen;
+    int next_number;
+    ioq_device caps[IOQ_MAXDEV], plays[IOQ_MAXDEV];
+    int ncap, nplay;
+    int32_t backend; /* (the list is that backend's) */
+} G_kept;
+
 IOQ_API int32_t ioq_init(int32_t backend) {
     if (backend != IOQ_BACKEND_SYSTEM && backend != IOQ_BACKEND_NULL) return IOQ_ERR_BAD_ARG;
     if (G.inited) return IOQ_OK;
     memset(&G, 0, sizeof(G));
+    G.ev_seq = G_kept.ev_seq;
+    G.ev_lost = G_kept.ev_lost;
+    G.devices_gen = G_kept.devices_gen;
+    G.next_number = G_kept.next_number;
+    if (backend == G_kept.backend) {
+        memcpy(G.caps, G_kept.caps, sizeof(G.caps));
+        memcpy(G.plays, G_kept.plays, sizeof(G.plays));
+        G.ncap = G_kept.ncap;
+        G.nplay = G_kept.nplay;
+    }
     G.backend = backend;
 #ifdef IOQ_TESTING
     copy_str(G.test_default, IOQ_FAKE_ID, sizeof(G.test_default));
@@ -1345,6 +1369,15 @@ IOQ_API void ioq_shutdown(void) {
     ioq_p_signal_free(G.done);
     ma_mutex_uninit(&G.call);
     ma_mutex_uninit(&G.lock);
+    G_kept.ev_seq = G.ev_seq;
+    G_kept.ev_lost = G.ev_lost;
+    G_kept.devices_gen = G.devices_gen;
+    G_kept.next_number = G.next_number;
+    memcpy(G_kept.caps, G.caps, sizeof(G.caps));
+    memcpy(G_kept.plays, G.plays, sizeof(G.plays));
+    G_kept.ncap = G.ncap;
+    G_kept.nplay = G.nplay;
+    G_kept.backend = G.backend;
     G.inited = 0;
 }
 

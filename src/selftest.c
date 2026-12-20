@@ -434,8 +434,26 @@ static void test_null_session(void) {
     check(idle == 0 && started2 == IOQ_OK && p->fn_calls > 3, "null: paused and keep_running without its device: no callback until started");
     ioq_stream_close(s);
     free(p);
+    const uint32_t gen = ioq_enumerate();
+    check(ioq_enumerate() == gen, "null: the device list's generation moves only when the list changes");
+    ioq_event last;
+    uint32_t seq = 0;
+    while (ioq_events(seq, &last, 1) == 1) seq = last.seq;
     ioq_shutdown();
     check(ioq_backend() == -1, "null: shut down");
+    /* again: an event cursor and the generation carry over */
+    ioq_init(IOQ_BACKEND_NULL);
+    p = (out_probe*)calloc(1, sizeof(out_probe));
+    c = out_config(256, 0);
+    cb.user = p;
+    s = ioq_stream_open(&c, &cb);
+    ioq_event e1;
+    const int got = ioq_events(seq, &e1, 1);
+    check(got == 1 && e1.seq == seq + 1 && ioq_enumerate() == gen && ioq_stream_number(s) > 1,
+          "null: after a shutdown and an init, an event cursor still works, the generation and the stream numbers go on");
+    ioq_stream_close(s);
+    free(p);
+    ioq_shutdown();
 }
 
 static int wait_for(ioq_stream* s, int (*ok)(const ioq_stream_status*), int ms) {
