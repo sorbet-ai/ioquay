@@ -653,7 +653,15 @@ void* ioq_p_signal_new(void) {
     ioq_sig* s = (ioq_sig*)calloc(1, sizeof(ioq_sig));
     if (!s) return NULL;
     pthread_mutex_init(&s->m, NULL);
-    pthread_cond_init(&s->c, NULL);
+#if defined(__APPLE__)
+    pthread_cond_init(&s->c, NULL); /* (its timed waits are relative: pthread_cond_timedwait_relative_np) */
+#else
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&s->c, &a);
+    pthread_condattr_destroy(&a);
+#endif
     return s;
 }
 
@@ -671,16 +679,22 @@ void ioq_p_signal_wait(void* h, int ms) {
     if (ms < 0) {
         while (!s->set) pthread_cond_wait(&s->c, &s->m);
     } else {
-        /* (the condition's clock: CLOCK_REALTIME, as macOS has no other) */
-        struct timespec t;
-        clock_gettime(CLOCK_REALTIME, &t);
-        t.tv_sec += ms / 1000;
-        t.tv_nsec += (long)(ms % 1000) * 1000000L;
-        if (t.tv_nsec >= 1000000000L) {
-            t.tv_sec++;
-            t.tv_nsec -= 1000000000L;
+        /* on the monotonic clock (ioq_clock_ns): a step of the wall clock neither stretches nor
+           cuts the wait */
+        const int64_t until = ioq_clock_ns() + (int64_t)ms * 1000000;
+        for (int64_t left; !s->set && (left = until - ioq_clock_ns()) > 0;) {
+#if defined(__APPLE__)
+            struct timespec rel = {(time_t)(left / 1000000000), (long)(left % 1000000000)};
+            pthread_cond_timedwait_relative_np(&s->c, &s->m, &rel);
+#else
+            struct timespec t;
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            const int64_t ns = (int64_t)t.tv_nsec + left % 1000000000;
+            t.tv_sec += (time_t)(left / 1000000000 + ns / 1000000000);
+            t.tv_nsec = (long)(ns % 1000000000);
+            pthread_cond_timedwait(&s->c, &s->m, &t);
+#endif
         }
-        while (!s->set && pthread_cond_timedwait(&s->c, &s->m, &t) == 0) {}
     }
     s->set = 0;
     pthread_mutex_unlock(&s->m);
