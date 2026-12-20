@@ -150,7 +150,7 @@ IOQ_API int32_t ioq_midi_current(int32_t* slot, int64_t* t_us);
 IOQ_API int32_t ioq_midi_inject(const char* id, const uint8_t* bytes, int32_t n);
 /* Feeds UMP words, untouched, to the ump sink as the MIDI 2.0 input with that id; an id that is no
  * system input makes a virtual MIDI 2.0 device (protocol 2). Returns the packets counted, or
- * IOQ_ERR_BAD_ARG / IOQ_ERR_MIDI_FULL. */
+ * IOQ_ERR_BAD_ARG (also when the words do not end on a whole packet) / IOQ_ERR_MIDI_FULL. */
 IOQ_API int32_t ioq_midi_inject_ump(const char* id, const uint32_t* words, int32_t n);
 /* Windows: what Windows MIDI Services said (empty: it is there), so the app can tell why there is
  * no MIDI 2.0; other systems: "". */

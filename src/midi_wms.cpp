@@ -186,10 +186,6 @@ extern "C" void ioq_wms_shutdown(void) {
 
 extern "C" void ioq_wms_diagnostic(int on) { g_diagnostic = on; }
 
-static winrt::Windows::Devices::Midi2::Enumeration::Midi1PortFlow MidiEndpointDeviceInformationFilters_Midi1Source() {
-    return winrt::Windows::Devices::Midi2::Enumeration::Midi1PortFlow::MidiMessageSource;
-}
-
 extern "C" int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
     if (!g_on) return 0;
     int k = 0;
@@ -214,7 +210,7 @@ extern "C" int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
                 out[k].midi1_count = 0;
                 try {
                     for (auto const& p : winrt::Windows::Devices::Midi2::Enumeration::Legacy::MidiLegacyPortDeviceInformation::FindAllForAssociatedEndpoint(
-                             e.EndpointDeviceId(), MidiEndpointDeviceInformationFilters_Midi1Source())) {
+                             e.EndpointDeviceId(), Midi1PortFlow::MidiMessageSource)) {
                         if (out[k].midi1_count >= IOQ_WMS_MIDI1_MAX) break;
                         const int j = out[k].midi1_count++;
                         out[k].midi1_number[j] = (int)p.Number();

@@ -279,6 +279,8 @@ static void test_ump(void) {
     char line[200];
     snprintf(line, sizeof(line), "midi 2.0: inject: %d words untouched to the UMP sink, %d packets counted, none to the byte sink", n, k);
     check(n == 9 && memcmp(got, w, sizeof(w)) == 0 && k == 4 && nb == 0, line);
+    check(ioq_midi_inject_ump("selftest ump", w, 8) == IOQ_ERR_BAD_ARG && ioq_midi_test_ump_sink_read(got, 64) == 0,
+          "midi 2.0: inject: words that end inside a packet are refused, none delivered");
     ioq_midi_device d;
     int proto = 0;
     for (int i = 0; i < ioq_midi_count(); i++)
@@ -429,6 +431,35 @@ static void test_refusing_sink(void) {
     ioq_midi_close("selftest-r");
 }
 
+/* an input closed while its batch waits for a refusing sink: nothing of it reaches the sink after
+ * the close returns, even once the sink takes again */
+static void refused_injector(void* arg) {
+    (void)arg;
+    static const uint8_t m[] = {0x90, 0x3C, 0x64};
+    ioq_midi_inject("selftest-closed", m, 3);
+}
+
+static void test_close_while_refused(void) {
+    uint8_t got[256];
+    while (sink_take(got, sizeof(got)) > 0) {}
+    static const uint8_t first[] = {0xB0, 0x01, 0x02};
+    ioq_midi_inject("selftest-closed", first, 3); /* made, before a sink is set */
+    ioq_midi_set_sinks(refusing_sink, NULL, NULL);
+    ioq_st((volatile uint32_t*)&g_refuse, (uint32_t)-1);
+    ioq_st(&g_refused, 0);
+    ioq_thread th = ioq_p_thread_start(refused_injector, NULL);
+    for (int i = 0; i < 200 && ioq_ld(&g_refused) < 3; i++) ioq_sleep_ms(1);
+    const int waiting = ioq_ld(&g_refused) >= 3;
+    ioq_midi_close("selftest-closed");
+    ioq_st((volatile uint32_t*)&g_refuse, 0); /* the sink takes again */
+    ioq_p_thread_join(th);
+    const int n = sink_take(got, sizeof(got));
+    char line[200];
+    snprintf(line, sizeof(line), "midi: an input closed while a refusing sink holds its batch: none of it reaches the sink after the close (%d bytes did)", n);
+    check(th && waiting && n == 0, line);
+    ioq_midi_set_sinks(NULL, NULL, NULL);
+}
+
 void ioq_selftest_midi(void (*say_fn)(const char* fmt, ...), void (*check_fn)(int ok, const char* what)) {
     say = say_fn;
     check = check_fn;
@@ -438,6 +469,7 @@ void ioq_selftest_midi(void (*say_fn)(const char* fmt, ...), void (*check_fn)(in
     } else {
         test_inject();
         test_refusing_sink();
+        test_close_while_refused();
         test_swap();
         test_ump();
         test_type2();

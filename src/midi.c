@@ -202,16 +202,20 @@ static void ring_push(int slot, const uint8_t* pk, int64_t t) {
     M.rw++;
 }
 
-/* n bytes of packets to the midi1 sink (g_deliver held): it takes all or none; none (0) is the
-   receiver's room full (sv_midi_write: the board's unsent MIDI), so they are written again every
-   millisecond while it drains, the lock let go of meanwhile (a sink switched in between gets them;
-   the previous one is no longer called), for up to IOQ_MIDI_SINK_WAIT_MS; only past that are they
-   lost, counted (ioq_midi_sink_lost). Never a part of a batch. */
-static void to_midi1(const uint8_t* pk, int n) {
+/* the input's delivery is current: open, and the same open (g_deliver held) */
+static int is_live(const mdev* d, uint32_t session) { return d->live && d->session == session; }
+
+/* n bytes of packets of an input (d, session) to the midi1 sink (g_deliver held): it takes all or
+   none; none (0) is the receiver's room full (sv_midi_write: the board's unsent MIDI), so they are
+   written again every millisecond while it drains, the lock let go of meanwhile (a sink switched in
+   between gets them; the previous one is no longer called; an input closed in between has them
+   dropped), for up to IOQ_MIDI_SINK_WAIT_MS; only past that are they lost, counted
+   (ioq_midi_sink_lost). Never a part of a batch. */
+static void to_midi1(const mdev* d, uint32_t session, const uint8_t* pk, int n) {
     /* (by the clock: a 1 ms sleep is 15.6 ms on Windows without a 1 ms timer period, so 500 tries
        were 8 s) */
     const int64_t until = ioq_clock_us() + (int64_t)IOQ_MIDI_SINK_WAIT_MS * 1000;
-    while (M.midi1) {
+    while (M.midi1 && is_live(d, session)) {
         if (M.midi1(M.user, pk, n) != 0) return;
         if (ioq_clock_us() >= until) {
             M.sink_lost += (uint32_t)(n / 4);
@@ -230,8 +234,8 @@ static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int6
     int total = 0;
     lk(&g_deliver);
     mdev* d = &M.dev[slot];
-    if (d->live && d->session == session) {
-        while (n > 0) {
+    if (is_live(d, session)) {
+        while (n > 0 && is_live(d, session)) { /* (to_midi1 lets the lock go: the input may close) */
             int used = 0;
             const int k = ioq_midi_parse(&d->parser, bytes, n, pk, 64, &used);
             bytes += used;
@@ -245,7 +249,7 @@ static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int6
             t_time = t;
             t_delivering = 1;
             if (M.midi1) {
-                to_midi1(pk, 4 * k);
+                to_midi1(d, session, pk, 4 * k);
             } else if (M.ump) {
                 /* MIDI 1.0 in UMP: type 2, group 0, the status and data bytes */
                 uint32_t w[64];
@@ -286,7 +290,7 @@ int ioq_midi_deliver_ump(int slot, uint32_t session, const uint32_t* words, int 
     int packets = 0;
     lk(&g_deliver);
     mdev* d = &M.dev[slot];
-    if (d->live && d->session == session) {
+    if (is_live(d, session)) {
         for (int i = 0; i < n; i += ioq_ump_words(words[i])) {
             ring_push_ump(slot, words[i], t);
             packets++;
@@ -1140,8 +1144,15 @@ static int inject_slot(const char* id, int protocol) {
     return s;
 }
 
+/* n words that end on a whole packet */
+static int whole_packets(const uint32_t* words, int n) {
+    int i = 0;
+    while (i < n) i += ioq_ump_words(words[i]);
+    return i == n;
+}
+
 IOQ_API int32_t ioq_midi_inject_ump(const char* id, const uint32_t* words, int32_t n) {
-    if (!id || !id[0] || (n > 0 && !words) || n < 0) return IOQ_ERR_BAD_ARG;
+    if (!id || !id[0] || (n > 0 && !words) || n < 0 || !whole_packets(words, n)) return IOQ_ERR_BAD_ARG;
     lk(&g_table);
     const int s = inject_slot(id, 2);
     if (s < 0) {
@@ -1168,21 +1179,10 @@ IOQ_API int32_t ioq_midi2_status(char* out, int32_t max) {
 IOQ_API int32_t ioq_midi_inject(const char* id, const uint8_t* bytes, int32_t n) {
     if (!id || !id[0] || (n > 0 && !bytes) || n < 0) return IOQ_ERR_BAD_ARG;
     lk(&g_table);
-    int s = find(id);
-    if (s < 0 || (!M.dev[s].is_virtual && !M.dev[s].present && !M.dev[s].open && !M.dev[s].listed)) {
-        if (s < 0) s = alloc_slot(id);
-        if (s < 0) {
-            ulk(&g_table);
-            return IOQ_ERR_MIDI_FULL;
-        }
-        mdev* d = &M.dev[s];
-        d->is_virtual = 1;
-        d->present = 1;
-        d->open = 1;
-        d->protocol = 1;
-        copy_str(d->name, id, sizeof(d->name));
-        set_live(d, 1);
-        refresh_locked(); /* lists it: the generation goes up */
+    const int s = inject_slot(id, 1);
+    if (s < 0) {
+        ulk(&g_table);
+        return IOQ_ERR_MIDI_FULL;
     }
     const int live = M.dev[s].open;
     const uint32_t session = M.dev[s].session;
