@@ -7,7 +7,7 @@
 #include "ioquay_util.h"
 #include "midi_internal.h"
 #include "platform.h"
-#include "ioquay_midi.h"
+#include "ioquay_test.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -92,7 +92,7 @@ static void test_parser(void) {
 
 /* ---------------------------------------------------------------- inject, sink, monitor */
 
-static int sink_take(uint8_t* out, int max) { return ioq_midi_test_sink_read(out, max); }
+static int sink_take(uint8_t* out, int max) { return ioq_test_midi_sink_read(out, max); }
 
 static void test_inject(void) {
     uint8_t junk[4096];
@@ -101,7 +101,7 @@ static void test_inject(void) {
     while (ioq_midi_events(ev, 64) > 0) {}
     const uint32_t lost0 = ioq_midi_events_lost();
 
-    ioq_midi_set_sinks(ioq_midi_test_sink, NULL, NULL);
+    ioq_midi_set_sinks(ioq_test_midi_sink, NULL, NULL);
     static const uint8_t in[] = {0x90, 0x3C, 0x64, 0xF8, 0x3E, 0x00, 0xF0, 0x01, 0x02, 0xF7, 0xD0, 0x22, 0xE1, 0x00, 0x48, 0xFE};
     static const uint8_t want[] = {0x09, 0x90, 0x3C, 0x64, 0x09, 0x90, 0x3E, 0x00, 0x0D, 0xD0, 0x22, 0x00, 0x0E, 0xE1, 0x00, 0x48};
     const int64_t t0 = ioq_clock_us();
@@ -268,18 +268,18 @@ static void test_system(void) {
 static void test_ump(void) {
     uint32_t got[64];
     uint8_t gotb[64];
-    while (ioq_midi_test_ump_sink_read(got, 64) > 0) {}
-    while (ioq_midi_test_sink_read(gotb, 64) > 0) {}
-    ioq_midi_set_sinks(ioq_midi_test_sink, ioq_midi_test_ump_sink, NULL);
+    while (ioq_test_ump_sink_read(got, 64) > 0) {}
+    while (ioq_test_midi_sink_read(gotb, 64) > 0) {}
+    ioq_midi_set_sinks(ioq_test_midi_sink, ioq_test_ump_sink, NULL);
     /* channel pressure (2 words), a note-on (2 words), a utility NOOP (1 word), a 4-word stream message */
     static const uint32_t w[] = {0x40D10000, 0x8CCCCCCC, 0x40913E00, 0xB0000000, 0x00000000, 0xF0000000, 0x11223344, 0x55667788, 0x99AABBCC};
     const int k = ioq_midi_inject_ump("selftest ump", w, 9);
-    const int n = ioq_midi_test_ump_sink_read(got, 64);
-    const int nb = ioq_midi_test_sink_read(gotb, 64);
+    const int n = ioq_test_ump_sink_read(got, 64);
+    const int nb = ioq_test_midi_sink_read(gotb, 64);
     char line[200];
     snprintf(line, sizeof(line), "midi 2.0: inject: %d words untouched to the UMP sink, %d packets counted, none to the byte sink", n, k);
     check(n == 9 && memcmp(got, w, sizeof(w)) == 0 && k == 4 && nb == 0, line);
-    check(ioq_midi_inject_ump("selftest ump", w, 8) == IOQ_ERR_BAD_ARG && ioq_midi_test_ump_sink_read(got, 64) == 0,
+    check(ioq_midi_inject_ump("selftest ump", w, 8) == IOQ_ERR_BAD_ARG && ioq_test_ump_sink_read(got, 64) == 0,
           "midi 2.0: inject: words that end inside a packet are refused, none delivered");
     ioq_midi_device d;
     int proto = 0;
@@ -288,7 +288,7 @@ static void test_ump(void) {
     check(proto == 2, "midi 2.0: the injected device is listed as MIDI 2.0 (protocol 2)");
     static const uint8_t b[] = {0x90, 60, 100};
     ioq_midi_inject("selftest bytes", b, 3);
-    check(ioq_midi_test_ump_sink_read(got, 64) == 0 && ioq_midi_test_sink_read(gotb, 64) == 4, "midi 2.0: a MIDI 1.0 input still goes to the byte sink only");
+    check(ioq_test_ump_sink_read(got, 64) == 0 && ioq_test_midi_sink_read(gotb, 64) == 4, "midi 2.0: a MIDI 1.0 input still goes to the byte sink only");
     ioq_midi_close("selftest ump");
     ioq_midi_close("selftest bytes");
     ioq_midi_set_sinks(NULL, NULL, NULL);
@@ -301,16 +301,16 @@ static int32_t current_sink(void* user, const uint32_t* words, int32_t n) {
     int64_t t = 0;
     g_cur_ok = ioq_midi_current(&slot, &t) && t > 0;
     g_cur_slot = slot;
-    return ioq_midi_test_ump_sink(user, words, n);
+    return ioq_test_ump_sink(user, words, n);
 }
 
 static void test_type2(void) {
     uint32_t got[64];
-    while (ioq_midi_test_ump_sink_read(got, 64) > 0) {}
+    while (ioq_test_ump_sink_read(got, 64) > 0) {}
     ioq_midi_set_sinks(NULL, current_sink, NULL);
     static const uint8_t b[] = {0x91, 60, 100, 0xC2, 7, 0xE3, 0x00, 0x40};
     const int k = ioq_midi_inject("selftest type2", b, (int32_t)sizeof(b));
-    const int n = ioq_midi_test_ump_sink_read(got, 64);
+    const int n = ioq_test_ump_sink_read(got, 64);
     ioq_midi_device d;
     int slot = -2;
     for (int i = 0; i < ioq_midi_count(); i++)
@@ -336,7 +336,7 @@ static void test_ump_system(void) {
     }
     char id[256], st[256];
     ioq_midi2_status(st, sizeof(st));
-    const int32_t r = ioq_midi_test_ump_source(id, sizeof(id));
+    const int32_t r = ioq_test_ump_source(id, sizeof(id));
     if (r != IOQ_OK) {
         say("skip  midi 2.0 through the system: no MIDI 2.0 source here (%d%s%s)\n", r, st[0] ? ": " : "", st);
         if (!was) ioq_midi_shutdown();
@@ -351,17 +351,17 @@ static void test_ump_system(void) {
     snprintf(line, sizeof(line), "midi 2.0 through the system: the source is listed as MIDI 2.0 (%.200s)", id);
     check(proto == 2, line);
     uint32_t got[64];
-    while (ioq_midi_test_ump_sink_read(got, 64) > 0) {}
-    ioq_midi_set_sinks(NULL, ioq_midi_test_ump_sink, NULL);
+    while (ioq_test_ump_sink_read(got, 64) > 0) {}
+    ioq_midi_set_sinks(NULL, ioq_test_ump_sink, NULL);
     const int32_t o = ioq_midi_open(id);
     snprintf(line, sizeof(line), "midi 2.0 through the system: the input opens (%d)", o);
     check(o == IOQ_OK, line);
     static const uint32_t w[] = {0x40D10000, 0x8CCCCCCC, 0x40913E00, 0xB0000000, 0x40813E00, 0x50000000};
-    const int32_t sent = ioq_midi_test_ump_send(w, 6);
+    const int32_t sent = ioq_test_ump_send(w, 6);
     int n = 0;
     for (int i = 0; i < 200 && n < 6; i++) {
         ioq_sleep_ms(5);
-        n += ioq_midi_test_ump_sink_read(got + n, 64 - n);
+        n += ioq_test_ump_sink_read(got + n, 64 - n);
     }
     snprintf(line, sizeof(line), "midi 2.0 through the system: sent (%d), %d words arrived untouched", sent, n);
     check(sent == IOQ_OK && n == 6 && memcmp(got, w, sizeof(w)) == 0, line);
@@ -385,7 +385,7 @@ static int32_t refusing_sink(void* user, const uint8_t* packets, int32_t n) {
         ioq_inc(&g_refused);
         return 0;
     }
-    return ioq_midi_test_sink(NULL, packets, n);
+    return ioq_test_midi_sink(NULL, packets, n);
 }
 
 static void test_refusing_sink(void) {
@@ -422,9 +422,9 @@ static void test_refusing_sink(void) {
     /* the test sink itself takes all or none */
     static uint8_t fill[65536];
     while (sink_take(got, sizeof(got)) > 0) {}
-    check(ioq_midi_test_sink(NULL, fill, 65532) == 65532 && ioq_midi_test_sink(NULL, fill, 8) == 0 && ioq_midi_test_sink(NULL, fill, 4) == 4,
+    check(ioq_test_midi_sink(NULL, fill, 65532) == 65532 && ioq_test_midi_sink(NULL, fill, 8) == 0 && ioq_test_midi_sink(NULL, fill, 4) == 4,
           "midi test sink: all or none, 0 when it does not fit (as sv_midi_write)");
-    while (ioq_midi_test_sink_read(fill, (int32_t)sizeof(fill)) > 0) {}
+    while (ioq_test_midi_sink_read(fill, (int32_t)sizeof(fill)) > 0) {}
 
     while (ioq_midi_events(ev, 64) > 0) {}
     ioq_midi_set_sinks(NULL, NULL, NULL);

@@ -50,7 +50,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a struct or a function below changes. */
-#define IOQ_MIDI_API_VERSION 2
+#define IOQ_MIDI_API_VERSION 3
 
 /* errors (besides IOQ_OK, IOQ_ERR_NOT_FOUND, IOQ_ERR_BAD_ARG, IOQ_ERR_NOT_INITIALISED of ioquay.h) */
 #define IOQ_ERR_MIDI_IN_USE -20 /* Windows: another program has that input open (MMSYSERR_ALLOCATED) */
@@ -160,27 +160,6 @@ IOQ_API int32_t ioq_midi2_status(char* out, int32_t max);
  * when it is full newer events are dropped (counted in ioq_midi_events_lost) until it is read. */
 IOQ_API int32_t ioq_midi_events(ioq_midi_event* out, int32_t max);
 IOQ_API uint32_t ioq_midi_events_lost(void);
-
-/* Tests: sinks that record what they get (up to 64 KB each; ioq_midi_test_sink takes a call all or
- * none, as sv_midi_write: 0 when it does not fit, the ump one drops the rest); their addresses
- * are the symbols' (dart:ffi: lib.lookup('ioq_midi_test_sink').address). The _read functions take
- * up to max recorded bytes / words (oldest first) and return how many. */
-IOQ_API int32_t ioq_midi_test_sink(void* user, const uint8_t* packets, int32_t n);
-IOQ_API int32_t ioq_midi_test_sink_read(uint8_t* out, int32_t max);
-IOQ_API int32_t ioq_midi_test_ump_sink(void* user, const uint32_t* words, int32_t n);
-IOQ_API int32_t ioq_midi_test_ump_sink_read(uint32_t* out, int32_t max);
-/* Tests, MIDI 2.0: a MIDI 2.0 source of the system that this process sends into: macOS, a CoreMIDI
- * virtual source of protocol 2.0; Windows, Windows MIDI Services' diagnostic loopback (A sends, B
- * is listed as the input). ioq_midi_test_ump_source writes the id of the input that receives it
- * (open that) and returns IOQ_OK, or an error when the system has none; ioq_midi_test_ump_send
- * sends whole UMP words through it. */
-IOQ_API int32_t ioq_midi_test_ump_source(char* id_out, int32_t max);
-IOQ_API int32_t ioq_midi_test_ump_send(const uint32_t* words, int32_t n);
-
-/* The MIDI self-test: the parser, injection through the sinks and the monitor, a sink swap while
- * another thread injects, listing the system's inputs (enumeration only: nothing is opened).
- * Returns the failures; the report as ioq_selftest's. */
-IOQ_API int32_t ioq_midi_selftest(char* report, int32_t report_size);
 
 #ifdef __cplusplus
 }

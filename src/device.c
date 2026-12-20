@@ -19,11 +19,18 @@
  * stream is open; the process opts out of power throttling. Exclusive mode is event driven with one
  * device period per buffer (WASAPI double-buffers it). macOS: Core Audio's HAL IO thread is real
  * time already.
+ *
+ * The test build (IOQ_TESTING: the ioquay_testing_* targets) adds what tests drive, ioquay_test.h:
+ * fake endpoints, a test volume, late buffers and a known input on null devices. Its parts here are
+ * the #ifdef IOQ_TESTING blocks; the library an app ships has none of them.
  */
 #include "ioquay.h"
 #include "ioquay_util.h"
 #include "platform.h"
 #include "policy.h"
+#ifdef IOQ_TESTING
+#include "ioquay_test.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -56,8 +63,10 @@ static void play_time_hook(struct ma_device* d, uint32_t frames, uint64_t t);
 #define IOQ_MAXDEV 64
 #define IOQ_MAXSTREAMS 16
 #define IOQ_EVLOG 512
+#ifdef IOQ_TESTING
 #define IOQ_SCRATCH 16384
 #define IOQ_FAKE_ID "fake-endpoint"
+#endif
 
 #define RE_STORM 1
 #define RE_POLICY 2
@@ -89,7 +98,6 @@ struct ioq_stream {
     volatile uint32_t tid, rt;
     volatile uint32_t learned_pub, note_pub, tried_pub; /* the policy, as the device thread left it */
     volatile uint32_t ahead_bits; /* float */
-    volatile uint32_t jit_n;
     ioq_evq evq;
     ma_spinlock glock; /* the policy and the storm window: the device thread's glitches and the service thread's stalls */
 
@@ -109,10 +117,15 @@ struct ioq_stream {
     uint32_t clock_n;
     double ahead_s;
     uint32_t ahead_n;
-    uint64_t grid_k, grid_last_ns; /* the fake endpoint's schedule */
-    double tin_phase;
-    float* scratch;
     int period, rate, channels, exclusive; /* what opened */
+
+#ifdef IOQ_TESTING
+    ioq_test_stream test;          /* its test setup (ioq_test_stream_open; fake: an output only) */
+    uint32_t late_n;               /* device thread: its buffers, for ioq_test_late_buffers */
+    uint64_t grid_k, grid_last_ns; /* device thread: the fake endpoint's schedule */
+    double tin_phase;              /* device thread: ioq_test_input's sine */
+    float* scratch;
+#endif
 };
 
 static struct {
@@ -147,9 +160,10 @@ static struct {
     void* watch;
     int32_t rt_service, timer_1ms, power_off;
 
-    /* tests */
-    volatile uint32_t jit_us, jit_every, jit_out;
-    volatile uint32_t tin_hz_bits, tin_amp_bits;
+#ifdef IOQ_TESTING
+    volatile uint32_t late_us, late_every, late_out; /* ioq_test_late_buffers */
+    volatile uint32_t tin_hz_bits, tin_amp_bits;     /* ioq_test_input */
+#endif
 } G;
 
 static void copy_str(char* dst, const char* src, size_t cap) {
@@ -223,18 +237,19 @@ static void rt_once(ioq_stream* s, ma_device* d) {
     ioq_evq_push(&s->evq, IOQ_EV_RT, ioq_now_us32(), (int32_t)f, 0, 0);
 }
 
-/* tests on the null backend: a late callback */
-static void jitter(ioq_stream* s) {
-    uint32_t us = ioq_ld(&G.jit_us), every = ioq_ld(&G.jit_every);
-    if (!us || !every || G.backend == IOQ_BACKEND_SYSTEM) return;
-    if (!s->cfg.capture && !ioq_ld(&G.jit_out)) return;
-    uint32_t k = ioq_inc(&s->jit_n);
-    if (k % every) return;
-    /* 1 ms .. us, spread over the callbacks */
-    uint32_t span = us > 1000 ? us - 1000 : 0;
-    uint32_t late = 1000 + (span ? (k * 2654435761u) % span : 0);
-    ioq_sleep_ms((int)((late + 500) / 1000));
+#ifdef IOQ_TESTING
+/* ioq_test_late_buffers (a null device's thread, before a callback): every every_n-th buffer late.
+ * A callback that follows the one before within IOQ_BURST_US is inside the same buffer (as the burst
+ * timing counts it): only a buffer's first callback sleeps, before its time is taken. */
+static void test_late_buffer(ioq_stream* s, ma_device* d) {
+    const uint32_t us = ioq_ld(&G.late_us), every = ioq_ld(&G.late_every);
+    if (!us || !every || d->pContext->backend != ma_backend_null) return;
+    if (!s->cfg.capture && !ioq_ld(&G.late_out)) return;
+    if (s->tm.have && ioq_now_us32() - s->tm.end_us <= IOQ_BURST_US) return;
+    if (++s->late_n % every) return;
+    ioq_sleep_ms((int)((us + 500) / 1000));
 }
+#endif
 
 /* a glitch (device thread): counted, noted, and when they keep coming the stream asks to be
  * opened again; an exclusive Bluetooth stream's policy may step its buffer */
@@ -281,9 +296,10 @@ static void glitch_from(ioq_stream* s, int service, int32_t type, int64_t t_ns, 
 
 static void glitch(ioq_stream* s, int32_t type, int64_t t_ns, int32_t a, int32_t b, int policy) { glitch_from(s, 0, type, t_ns, a, b, policy); }
 
-/* the fake endpoint (tests): when this buffer would come on a radio waking every wake_ms */
+#ifdef IOQ_TESTING
+/* the fake endpoint: when this buffer would come on a radio waking every wake_us */
 static void fake_grid(ioq_stream* s, uint32_t n) {
-    const double wake_ns = s->cfg.fake_wake_us * 1e3;
+    const double wake_ns = s->test.wake_us * 1e3;
     const uint64_t period_ns = (uint64_t)(1e9 * n / s->rate);
     uint64_t at = (uint64_t)(1e9 * (double)(s->grid_k * n) / s->rate);
     if (wake_ns > 0) at = (uint64_t)(ceil((double)at / wake_ns) * wake_ns);
@@ -293,12 +309,31 @@ static void fake_grid(ioq_stream* s, uint32_t n) {
     s->grid_k++;
 }
 
+/* ioq_test_input: a known sine as a null input (its device gives silence); else x */
+static float* test_input(ioq_stream* s, ma_device* d, float* x, ma_uint32 n) {
+    const float hz = ioq_ldf(&G.tin_hz_bits);
+    const int ch = (int)d->capture.channels;
+    if (!x || hz <= 0 || d->pContext->backend != ma_backend_null || !s->scratch || n * (uint32_t)ch > IOQ_SCRATCH * 2) return x;
+    const float a = ioq_ldf(&G.tin_amp_bits);
+    const double step = 2.0 * 3.14159265358979323846 * hz / (double)d->sampleRate;
+    for (ma_uint32 i = 0; i < n; i++) {
+        const float v = (float)(a * sin(s->tin_phase));
+        for (int c = 0; c < ch; c++) s->scratch[(size_t)i * ch + c] = v;
+        s->tin_phase += step;
+        if (s->tin_phase > 6.283185307179586) s->tin_phase -= 6.283185307179586;
+    }
+    return s->scratch;
+}
+#endif
+
 /* the wake-up's timing (device thread): bursts, late wake-ups, slow callbacks */
 static void account(ioq_stream* s, ma_device* d, uint32_t n, int64_t t0_ns) {
     const uint32_t now32 = (uint32_t)(t0_ns / 1000);
     const uint32_t gap = ioq_timing_cb(&s->tm, n, now32);
     if (d->pContext->backend == ma_backend_null) {
-        if (s->cfg.fake && !s->cfg.capture && !s->on_null) fake_grid(s, n);
+#ifdef IOQ_TESTING
+        if (s->test.fake && !s->on_null) fake_grid(s, n);
+#endif
         return; /* (the null backend's timing is the test machine's: no glitches counted from it) */
     }
     const double period_us = s->rate > 0 ? 1e6 * s->period / s->rate : 0;
@@ -345,24 +380,16 @@ static void play_time_hook(struct ma_device* dv, uint32_t n, uint64_t t) {
 static void capture_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     (void)out;
     ioq_stream* s = (ioq_stream*)d->pUserData;
+#ifdef IOQ_TESTING
+    test_late_buffer(s, d);
+#endif
     const int64_t t0 = ioq_clock_ns();
     rt_once(s, d);
-    jitter(s);
     float* x = (float*)in;
-    const float tin_hz = ioq_ldf(&G.tin_hz_bits);
+#ifdef IOQ_TESTING
+    x = test_input(s, d, x, n);
+#endif
     const int ch = (int)d->capture.channels;
-    if (x && tin_hz > 0 && d->pContext->backend == ma_backend_null && s->scratch && n * (uint32_t)ch <= IOQ_SCRATCH * 2) {
-        /* ioq_test_input: a known sine as the input (the null capture device gives silence) */
-        const float a = ioq_ldf(&G.tin_amp_bits);
-        const double step = 2.0 * 3.14159265358979323846 * tin_hz / (double)d->sampleRate;
-        for (ma_uint32 i = 0; i < n; i++) {
-            const float v = (float)(a * sin(s->tin_phase));
-            for (int c = 0; c < ch; c++) s->scratch[(size_t)i * ch + c] = v;
-            s->tin_phase += step;
-            if (s->tin_phase > 6.283185307179586) s->tin_phase -= 6.283185307179586;
-        }
-        x = s->scratch;
-    }
     ioq_block b;
     memset(&b, 0, sizeof(b));
     b.host_ns = t0;
@@ -429,9 +456,11 @@ static void last_stages(ioq_stream* s, float* o, ma_uint32 n, int ch) {
 static void playback_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     (void)in;
     ioq_stream* s = (ioq_stream*)d->pUserData;
+#ifdef IOQ_TESTING
+    test_late_buffer(s, d);
+#endif
     const int64_t t0 = ioq_clock_ns();
     rt_once(s, d);
-    jitter(s);
     const int ch = (int)d->playback.channels;
     float* o = (float*)out;
     ioq_block b;
@@ -547,20 +576,23 @@ static void device_periods(ma_device_type type, const ma_device_id* id, int32_t*
 #endif
 }
 
-/* a fake endpoint's description (tests): smallest period 3 ms, default 10 ms */
-static void fake_endpoint(const ioq_stream_config* c, ioq_device* d) {
+#ifdef IOQ_TESTING
+/* a fake endpoint's description: smallest period 3 ms, default 10 ms */
+static void fake_endpoint(const ioq_stream* s, ioq_device* d) {
+    const ioq_stream_config* c = &s->cfg;
     memset(d, 0, sizeof(*d));
     const int rate = c->rate > 0 ? c->rate : 48000;
     copy_str(d->id, c->device[0] ? c->device : IOQ_FAKE_ID, sizeof(d->id));
     copy_str(d->name, d->id, sizeof(d->name));
     d->is_default = 1;
-    d->bus = c->fake_bus;
+    d->bus = s->test.bus;
     d->period_min = rate * 3 / 1000;
     d->period_default = rate / 100;
     d->native_bits = -32;
     d->native_rate = d->shared_rate = d->exclusive_rate = rate;
     d->native_channels = 2;
 }
+#endif
 
 static void do_enumerate(void* arg) {
     (void)arg;
@@ -743,10 +775,11 @@ typedef struct {
     int32_t bus, dmin, ddef, excl_result, err;
 } opening;
 
-/* a fake endpoint (tests): a null device with a fake endpoint's description and the policy */
+#ifdef IOQ_TESTING
+/* a fake endpoint: a null device with a fake endpoint's description and the policy */
 static ma_result open_fake(ioq_stream* s, opening* o) {
     ioq_device fd;
-    fake_endpoint(&s->cfg, &fd);
+    fake_endpoint(s, &fd);
     copy_str(o->id, fd.id, sizeof(o->id));
     copy_str(o->name, fd.name, sizeof(o->name));
     o->bus = fd.bus;
@@ -758,6 +791,7 @@ static ma_result open_fake(ioq_stream* s, opening* o) {
     if (s->cfg.exclusive && !s->exclusive) o->excl_result = IOQ_EXCL_POLICY;
     return init_device(s, &G.ctx_null, NULL, ma_share_mode_shared, s->exclusive ? f : o->ddef, s->cfg.rate);
 }
+#endif
 
 static ma_result open_null_device(ioq_stream* s, opening* o) {
     copy_str(o->id, "null", sizeof(o->id));
@@ -866,7 +900,9 @@ static void begin_session(ioq_stream* s) {
     s->ahead_s = 0;
     s->ahead_n = 0;
     ioq_stf(&s->ahead_bits, 0);
+#ifdef IOQ_TESTING
     s->grid_k = s->grid_last_ns = 0;
+#endif
     s->fade_total = s->cfg.fade_in_ms > 0 ? (uint32_t)((int64_t)s->cfg.fade_in_ms * s->rate / 1000) : 0;
     s->fade_done = 0;
     ioq_st(&s->tid, 0);
@@ -878,9 +914,10 @@ static void begin_session(ioq_stream* s) {
     if (s->evol) {
         const float rv = ioq_p_endpoint_volume_read(s->evol);
         v = rv < 0 ? 0.0f : rv; /* (unreadable: silent rather than loud, as service_stream) */
-    } else if (!s->on_null && !capture && s->dev.pContext->backend == ma_backend_null && s->cfg.test_volume_on) {
-        v = s->cfg.test_volume;
     }
+#ifdef IOQ_TESTING
+    if (!s->on_null && !capture && s->dev.pContext->backend == ma_backend_null && s->test.volume_on) v = s->test.volume;
+#endif
     ioq_stf(&s->vol_bits, v);
     s->vol_cur = v; /* the first block starts at the volume */
 }
@@ -942,13 +979,19 @@ static void open_device(ioq_stream* s) {
     s->exclusive = 0;
     s->on_null = 0;
     s->started = 0;
-    const int fake = s->cfg.fake && !s->cfg.capture;
+#ifdef IOQ_TESTING
+    const int fake = s->test.fake;
+#else
+    const int fake = 0;
+#endif
     ma_result r;
     if ((fake || s->cfg.null_device) && !G.ctx_null_ok) {
         o.err = IOQ_ERR_NO_CONTEXT; /* (never the system's device instead) */
         r = MA_ERROR;
+#ifdef IOQ_TESTING
     } else if (fake) {
         r = open_fake(s, &o);
+#endif
     } else if (s->cfg.null_device) {
         r = open_null_device(s, &o);
     } else {
@@ -994,6 +1037,9 @@ static void open_null(ioq_stream* s) {
 typedef struct {
     const ioq_stream_config* cfg;
     const ioq_callbacks* cb;
+#ifdef IOQ_TESTING
+    const ioq_test_stream* test; /* NULL: none */
+#endif
     ioq_stream* out;
 } open_req;
 
@@ -1009,7 +1055,11 @@ static void do_open(void* arg) {
     s->cfg.device[sizeof(s->cfg.device) - 1] = 0;
     s->cb = *q->cb;
     s->number = ++G.next_number;
+#ifdef IOQ_TESTING
+    if (q->test) s->test = *q->test;
+    if (s->cfg.capture) s->test.fake = 0; /* (an output only) */
     s->scratch = (float*)calloc(IOQ_SCRATCH * 2, sizeof(float));
+#endif
     ioq_stf(&s->vol_bits, 1.0f);
     s->st.capture = s->cfg.capture;
     ma_mutex_lock(&G.lock);
@@ -1028,7 +1078,9 @@ static void do_close(void* arg) {
         if (G.streams[i] == s) G.streams[i] = NULL;
     G.ev_lost += ioq_ld(&s->evq.lost); /* (ioq_events_lost never goes down) */
     ma_mutex_unlock(&G.lock);
+#ifdef IOQ_TESTING
     free(s->scratch);
+#endif
     free(s);
 }
 
@@ -1239,7 +1291,10 @@ IOQ_API int32_t ioq_devices_changed(void) {
 
 IOQ_API ioq_stream* ioq_stream_open(const ioq_stream_config* c, const ioq_callbacks* cb) {
     if (!G.inited || !c || !cb || !cb->fn) return NULL;
-    open_req q = {c, cb, NULL};
+    open_req q;
+    memset(&q, 0, sizeof(q));
+    q.cfg = c;
+    q.cb = cb;
     run_on_service(do_open, &q);
     return q.out;
 }
@@ -1277,27 +1332,6 @@ IOQ_API int32_t ioq_stream_start(ioq_stream* s) {
     start_req q = {s, IOQ_OK};
     run_on_service(do_start, &q);
     return q.rc;
-}
-
-typedef struct {
-    ioq_stream* s;
-    int32_t on;
-    float volume;
-} test_volume_req;
-
-/* (on the service thread: the stream's config is the service thread's) */
-static void do_test_volume(void* arg) {
-    const test_volume_req* q = (const test_volume_req*)arg;
-    ioq_stream* s = q->s;
-    s->cfg.test_volume_on = q->on ? 1 : 0;
-    s->cfg.test_volume = q->volume;
-    if (s->dev_open && !s->on_null && !s->cfg.capture && s->dev.pContext->backend == ma_backend_null) ioq_stf(&s->vol_bits, q->on ? q->volume : 1.0f);
-}
-
-IOQ_API void ioq_stream_test_volume(ioq_stream* s, int32_t on, float volume) {
-    if (!G.inited || !s) return;
-    test_volume_req q = {s, on, volume};
-    run_on_service(do_test_volume, &q);
 }
 
 IOQ_API void ioq_stream_measure(ioq_stream* s, int32_t on) {
@@ -1387,13 +1421,49 @@ IOQ_API void ioq_rt_info(int32_t* service_rt, int32_t* timer_1ms, int32_t* power
     if (power_throttling_off) *power_throttling_off = G.power_off;
 }
 
-IOQ_API void ioq_test_jitter(int32_t max_late_us, int32_t every_n, int32_t output) {
-    ioq_st(&G.jit_us, (uint32_t)(max_late_us > 0 ? max_late_us : 0));
-    ioq_st(&G.jit_every, (uint32_t)(every_n > 0 ? every_n : 0));
-    ioq_st(&G.jit_out, output ? 1u : 0u);
+/* ======================================================================== the test build */
+
+#ifdef IOQ_TESTING
+IOQ_API ioq_stream* ioq_test_stream_open(const ioq_stream_config* c, const ioq_callbacks* cb, const ioq_test_stream* t) {
+    if (!G.inited || !c || !cb || !cb->fn) return NULL;
+    open_req q;
+    memset(&q, 0, sizeof(q));
+    q.cfg = c;
+    q.cb = cb;
+    q.test = t;
+    run_on_service(do_open, &q);
+    return q.out;
+}
+
+typedef struct {
+    ioq_stream* s;
+    int32_t on;
+    float volume;
+} test_volume_req;
+
+/* (on the service thread: the stream's setup is the service thread's) */
+static void do_test_volume(void* arg) {
+    const test_volume_req* q = (const test_volume_req*)arg;
+    ioq_stream* s = q->s;
+    s->test.volume_on = q->on ? 1 : 0;
+    s->test.volume = q->volume;
+    if (s->dev_open && !s->on_null && !s->cfg.capture && s->dev.pContext->backend == ma_backend_null) ioq_stf(&s->vol_bits, q->on ? q->volume : 1.0f);
+}
+
+IOQ_API void ioq_test_stream_volume(ioq_stream* s, int32_t on, float volume) {
+    if (!G.inited || !s) return;
+    test_volume_req q = {s, on, volume};
+    run_on_service(do_test_volume, &q);
+}
+
+IOQ_API void ioq_test_late_buffers(int32_t late_us, int32_t every_n, int32_t output) {
+    ioq_st(&G.late_out, output ? 1u : 0u);
+    ioq_st(&G.late_every, (uint32_t)(every_n > 0 ? every_n : 0));
+    ioq_st(&G.late_us, (uint32_t)(late_us > 0 ? late_us : 0));
 }
 
 IOQ_API void ioq_test_input(float hz, float amplitude) {
     ioq_stf(&G.tin_amp_bits, amplitude);
     ioq_stf(&G.tin_hz_bits, hz);
 }
+#endif

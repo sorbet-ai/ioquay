@@ -25,8 +25,10 @@ void ioq_midi_parser_reset(ioq_midi_parser* p);
  * (less than n only when out filled up: call again with the rest). */
 int ioq_midi_parse(ioq_midi_parser* p, const uint8_t* in, int n, uint8_t* out, int max_packets, int* used);
 
+#ifdef IOQ_TESTING
 /* the self-test's MIDI part (selftest_midi.c); say/check are selftest.c's */
 void ioq_selftest_midi(void (*say)(const char* fmt, ...), void (*check)(int ok, const char* what));
+#endif
 int ioq_midi_internal_inited(void);
 
 /* MIDI 2.0: whole UMP words of one input (slot, session) to the UMP sink and the monitor; returns
@@ -48,12 +50,14 @@ typedef struct {
 int ioq_wms_init(void); /* 1: there (its service and SDK), 0: not (ioq_wms_status says why) */
 void ioq_wms_shutdown(void);
 const char* ioq_wms_status(void);
-void ioq_wms_diagnostic(int on); /* tests: list the diagnostic loopback's B too */
 int ioq_wms_enumerate(ioq_wms_endpoint* out, int max);
 int ioq_wms_open(const char* id, int slot, uint32_t session);
 void ioq_wms_close(int slot);
+#ifdef IOQ_TESTING
+void ioq_wms_diagnostic(int on); /* list the diagnostic loopback's B too */
 int ioq_wms_test_source(char* id_out, int max);
 int ioq_wms_test_send(const uint32_t* words, int n);
+#endif
 #endif
 int ioq_midi_internal_has_sink(void);
 const char* ioq_midi_internal_client(void); /* the app's name (ioq_midi_init) */

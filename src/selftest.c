@@ -4,8 +4,7 @@
  * ioq_selftest: the timing, the ring, the event queue and the policy on a simulated clock, then
  * sessions on the null and fake backends (no real device is ever opened); ioq_midi_selftest, the MIDI
  * layer's (selftest_midi.c). */
-#include "ioquay.h"
-#include "ioquay_midi.h"
+#include "ioquay_test.h"
 #include "ioquay_util.h"
 #include "midi_internal.h"
 #include "policy.h"
@@ -230,10 +229,12 @@ static void test_null_session(void) {
     p = (out_probe*)calloc(1, sizeof(out_probe));
     p->expect_gain = 0.5f;
     c = out_config(256, 1);
-    c.test_volume_on = 1;
-    c.test_volume = 0.5f;
+    ioq_test_stream t;
+    memset(&t, 0, sizeof(t));
+    t.volume_on = 1;
+    t.volume = 0.5f;
     cb.user = p;
-    s = ioq_stream_open(&c, &cb);
+    s = ioq_test_stream_open(&c, &cb, &t);
     ioq_sleep_ms(200);
     ioq_stream_status_get(s, &st);
     check(st.volume == 0.5f && p->mismatch == 0 && p->post_calls > 3, "null: an exclusive output's system volume, exactly");
@@ -287,6 +288,30 @@ static void test_null_session(void) {
     ioq_stream_close(s);
     free(q);
     ioq_test_input(0, 0);
+
+    /* late buffers: every 4th of an output 40 ms late, the whole buffer (its first callback sleeps
+       before its time is taken): an interval between buffers 40 ms longer than the device's (30 ms
+       checked: a sleep may end a timer tick early) */
+    p = (out_probe*)calloc(1, sizeof(out_probe));
+    p->expect_gain = 1.0f;
+    c = out_config(64, 0);
+    cb.user = p;
+    s = ioq_stream_open(&c, &cb);
+    ioq_sleep_ms(300);
+    ioq_stream_status_get(s, &st);
+    const uint32_t gap0 = st.max_gap_us;
+    ioq_test_late_buffers(40000, 4, 1);
+    ioq_sleep_ms(400);
+    ioq_test_late_buffers(0, 0, 0);
+    ioq_stream_status_get(s, &st);
+    {
+        char what[160];
+        snprintf(what, sizeof(what), "null: late buffers: an interval %.1f ms (%.1f ms before, every %.1f ms)", st.max_gap_us / 1000.0, gap0 / 1000.0,
+                 st.nominal_us / 1000.0);
+        check(st.max_gap_us >= st.nominal_us + 30000, what);
+    }
+    ioq_stream_close(s);
+    free(p);
 
     /* a device that is not there */
     p = (out_probe*)calloc(1, sizeof(out_probe));
@@ -349,11 +374,13 @@ static void test_fake_session(void) {
     p->expect_gain = 1.0f;
     ioq_stream_config c = out_config(128, 1);
     c.whole_buffers = 0;
-    c.fake = 1;
-    c.fake_bus = IOQ_BUS_BLUETOOTH;
-    c.fake_wake_us = 20000;
+    ioq_test_stream t;
+    memset(&t, 0, sizeof(t));
+    t.fake = 1;
+    t.bus = IOQ_BUS_BLUETOOTH;
+    t.wake_us = 20000;
     ioq_callbacks cb = {out_fn, out_post, NULL, p};
-    ioq_stream* s = ioq_stream_open(&c, &cb);
+    ioq_stream* s = ioq_test_stream_open(&c, &cb, &t);
     ioq_stream_status st;
     check(wait_for(s, raised, 3000), "fake: its glitches double the buffer (960 frames)");
     ioq_stream_status_get(s, &st);
@@ -368,7 +395,7 @@ static void test_fake_session(void) {
 
     /* the same, opened paused and started: the policy's reopen starts it again */
     c.paused = 1;
-    s = ioq_stream_open(&c, &cb);
+    s = ioq_test_stream_open(&c, &cb, &t);
     check(ioq_stream_start(s) == IOQ_OK && wait_for(s, raised, 3000), "fake: opened paused and started, the policy reopens it");
     ioq_stream_status_get(s, &st);
     const uint32_t cb0 = st.callbacks;
@@ -379,9 +406,9 @@ static void test_fake_session(void) {
     c.paused = 0;
 
     /* every 40 ms: past twice the default period, shared */
-    c.fake_wake_us = 40000;
+    t.wake_us = 40000;
     c.learned = 960; /* (what the app kept from the first stream) */
-    s = ioq_stream_open(&c, &cb);
+    s = ioq_test_stream_open(&c, &cb, &t);
     check(wait_for(s, went_shared, 3000), "fake: glitching at 960, it plays shared");
     check(first_policy(ioq_stream_number(s), -1, 960), "fake: the app's memory opened it at 960");
     ioq_stream_status_get(s, &st);
@@ -398,16 +425,16 @@ static void test_fake_session(void) {
     ioq_stream_close(s);
 
     /* a USB endpoint on the same grid: the buffer asked, glitches counted, no step */
-    c.fake_bus = IOQ_BUS_USB;
-    c.fake_wake_us = 20000;
+    t.bus = IOQ_BUS_USB;
+    t.wake_us = 20000;
     c.learned = 0;
-    s = ioq_stream_open(&c, &cb);
+    s = ioq_test_stream_open(&c, &cb, &t);
     ioq_sleep_ms(400);
     ioq_stream_status_get(s, &st);
     check(st.exclusive && st.period == 144 && st.late > 3 && st.recoveries == 0, "fake: a USB endpoint keeps its buffer and counts its late wake-ups");
     ioq_stream_close(s);
     c.reopen_on_storm = 1;
-    s = ioq_stream_open(&c, &cb);
+    s = ioq_test_stream_open(&c, &cb, &t);
     ioq_sleep_ms(400);
     ioq_stream_status_get(s, &st);
     check(st.recoveries >= 1, "fake: a storm of them opens the stream again");
@@ -416,12 +443,13 @@ static void test_fake_session(void) {
     /* a null device under any backend: no device, real timing, the test volume */
     c = out_config(256, 0);
     c.null_device = 1;
-    c.test_volume_on = 1;
-    c.test_volume = 0.25f;
+    memset(&t, 0, sizeof(t));
+    t.volume_on = 1;
+    t.volume = 0.25f;
     p->expect_gain = 0.25f;
     p->got_first = 0;
     p->mismatch = 0;
-    s = ioq_stream_open(&c, &cb);
+    s = ioq_test_stream_open(&c, &cb, &t);
     ioq_sleep_ms(200);
     ioq_stream_status_get(s, &st);
     check(st.state == IOQ_STREAM_RUNNING && st.period == 256 && st.volume == 0.25f && p->mismatch == 0 && strcmp(st.device_id, "null") == 0,

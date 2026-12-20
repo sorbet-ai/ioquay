@@ -1,6 +1,6 @@
 # ioquay
 
-One native audio and MIDI library for desktop apps, with a C ABI for Dart FFI and C++ alike:
+One native audio and MIDI library for desktop apps, with a C ABI (Rust, C, C++ alike):
 
 - one enumeration of inputs and outputs: stable ids, the bus each is on (USB, Bluetooth, built-in,
   HDMI, ...), USB IDs, native formats, device periods, the shared and exclusive rates;
@@ -18,19 +18,34 @@ One native audio and MIDI library for desktop apps, with a C ABI for Dart FFI an
 - MIDI in (`include/ioquay_midi.h`): WinMM and Windows MIDI Services (UMP), CoreMIDI (MIDI 1.0 bytes
   and MIDI 2.0 UMP), the ALSA sequencer; stable ids and slots, hot-plug by refresh; two sinks on the
   driver's thread: MIDI 1.0 as USB-MIDI packets, and UMP (MIDI 2.0 untouched, MIDI 1.0 as type 2
-  when no MIDI 1.0 sink is set); injection of virtual inputs for tests; a monitor ring;
+  when no MIDI 1.0 sink is set); injection of virtual inputs; a monitor ring;
 - real-time scheduling: MMCSS "Pro Audio" at critical priority, a 1 ms timer while a stream is open,
   no power throttling (Windows); Core Audio's real-time IO thread.
 
 `include/ioquay.h` is the API, `include/ioquay_util.h` the lock-free pieces (ring, burst timing, event
 queue, clock) for an app's own real-time code.
 
+## The library and its test build
+
+An app ships `ioquay_static`, `ioquay_objects` (built into its own shared library, which exports
+ioquay's functions) or the shared `ioquay`. Its tests link the test build instead,
+`ioquay_testing_static` or `ioquay_testing_objects`: the same sources built with `IOQ_TESTING`, and
+the self-tests, with what tests drive (`include/ioquay_test.h`): fake endpoints, a test volume, late
+buffers and a known input on null devices, MIDI sinks that record, a MIDI 2.0 source to send into.
+The structs are the same in both. The shipped library has none of it (`ioquay_check --shipped`
+checks the shared library's exports).
+
+A build that is not CMake's (a Rust crate's build script) takes what the library needs from the
+system from `pkgconfig/<config>/ioquay.pc` (or `ioquay_testing.pc`) in the build folder: `Libs`,
+`Libs.private`, and on Windows `runtime_dir` and `runtime_files`, the Windows MIDI Services SDK's
+files that go beside the executable.
+
 ## Build and test
 
     git submodule update --init
     cmake -S . -B build
     cmake --build build --config Release
-    ctest --test-dir build -C Release        # the self-test: null and fake backends only
+    ctest --test-dir build -C Release        # the self-tests (null and fake backends only), the shipped library's exports
     build/Release/ioquay_check --list           # this computer's devices (nothing is opened)
 
 Before pushing, run `ci/local.sh`: CI's jobs on this commit, here (Windows, a Mac over ssh, Linux in Docker).
@@ -44,11 +59,11 @@ MIDI 2.0; its DLL and .pri (`IOQ_MIDI2_FILES`) go next to the app's exe.
 ## Tests never open a real device
 
 The self-test runs on null devices (miniaudio's null backend: silent, with real timing) and on fake
-endpoints: a null device on a chosen bus that wakes on a grid (`ioq_stream_config.fake`,
-`fake_bus`, `fake_wake_us`), so a Bluetooth radio's late wake-ups and the policy's steps are the
-same on any machine. Any stream can be a null device on either backend (`null_device`), and a
-stream can be opened paused and started once the app has set up what its callback needs
-(`paused`, `ioq_stream_start`).
+endpoints: a null device on a chosen bus that wakes on a grid (`ioq_test_stream_open` with
+`ioq_test_stream.fake`, `bus`, `wake_us`), so a Bluetooth radio's late wake-ups and the policy's
+steps are the same on any machine. Any stream can be a null device on either backend
+(`null_device`), and a stream can be opened paused and started once the app has set up what its
+callback needs (`paused`, `ioq_stream_start`).
 
 ## License
 

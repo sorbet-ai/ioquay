@@ -99,9 +99,11 @@ bool g_on = false;
 std::string g_why = "not started";
 MidiSession g_session{nullptr};
 Conn g_conn[IOQ_MIDI_MAX];
+#ifdef IOQ_TESTING
 int g_diagnostic = 0;
-// tests: the loopback's sending side
+// the diagnostic loopback's sending side (ioq_test_ump_source)
 MidiEndpointConnection g_test_out{nullptr};
+#endif
 
 std::string utf8(hstring const& s) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
@@ -121,7 +123,7 @@ const char* kPrefix = "ump:";
 
 }  // namespace
 
-// the SDK's DLL may sit next to this library rather than next to the exe (tests run from dart.exe):
+// the SDK's DLL may sit next to this library rather than next to the exe (a test runner's):
 // its folder joins the DLL search path that C++/WinRT's fallback uses
 static void search_next_to_this_library(void) {
     static bool done = false;
@@ -171,10 +173,12 @@ extern "C" void ioq_wms_shutdown(void) {
                     k.c = nullptr;
                 }
             }
+#ifdef IOQ_TESTING
             if (g_test_out) {
                 g_session.DisconnectEndpointConnection(g_test_out.ConnectionId());
                 g_test_out = nullptr;
             }
+#endif
             g_session.Close();
         } catch (...) {
         }
@@ -184,15 +188,15 @@ extern "C" void ioq_wms_shutdown(void) {
     g_why = "not started";
 }
 
-extern "C" void ioq_wms_diagnostic(int on) { g_diagnostic = on; }
-
 extern "C" int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
     if (!g_on) return 0;
     int k = 0;
     g_worker.run([&] {
         try {
             auto f = MidiEndpointDeviceInformationFilters::StandardNativeUniversalMidiPacketFormat;
+#ifdef IOQ_TESTING
             if (g_diagnostic) f = f | MidiEndpointDeviceInformationFilters::DiagnosticLoopback;
+#endif
             for (auto const& e : MidiEndpointDeviceInformation::FindAll(MidiEndpointDeviceInformationSortOrder::Name, f)) {
                 if (k >= max) break;
                 // the diagnostic loopback's A side only sends into B: B is the input
@@ -277,8 +281,11 @@ extern "C" void ioq_wms_close(int slot) {
     });
 }
 
-// tests: the diagnostic loopback (Service Test Loopback A sends, B receives): the id of B as an
-// input, and A opened to send
+#ifdef IOQ_TESTING
+extern "C" void ioq_wms_diagnostic(int on) { g_diagnostic = on; }
+
+// the diagnostic loopback (Service Test Loopback A sends, B receives): the id of B as an input, and
+// A opened to send
 extern "C" int ioq_wms_test_source(char* id_out, int max) {
     if (!g_on) return IOQ_ERR_MIDI_SYSTEM;
     int32_t r = IOQ_ERR_NOT_FOUND;
@@ -323,3 +330,4 @@ extern "C" int ioq_wms_test_send(const uint32_t* words, int n) {
     });
     return r;
 }
+#endif

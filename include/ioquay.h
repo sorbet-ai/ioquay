@@ -20,6 +20,9 @@
  * function is safe to call from any thread, except from inside a stream's callbacks; ioq_init and
  * ioq_shutdown are the app's to order (not at once, and no other call of this file while either
  * runs).
+ *
+ * What tests drive (fake endpoints, late buffers, a known input, the self-tests) is not in this
+ * library: it is in its test build (ioquay_test.h, the ioquay_testing_* targets).
  */
 #ifndef IOQ_H
 #define IOQ_H
@@ -33,13 +36,12 @@ extern "C" {
 #endif
 
 /* Bumped whenever a struct or a function below changes. */
-#define IOQ_API_VERSION 1
+#define IOQ_API_VERSION 2
 
 /* backends (ioq_init) */
 #define IOQ_BACKEND_SYSTEM 0 /* WASAPI, Core Audio, ALSA */
 #define IOQ_BACKEND_NULL 1   /* silent devices with real timing (tests): miniaudio's null backend */
-/* (On either backend a stream can run on a null device of its own: ioq_stream_config.null_device,
- * and the fake endpoint for tests: .fake.) */
+/* (On either backend a stream can run on a null device of its own: ioq_stream_config.null_device.) */
 
 /* errors */
 #define IOQ_OK 0
@@ -117,15 +119,6 @@ typedef struct ioq_stream_config {
                                  frames, -1 shared only, 0 nothing */
     int32_t whole_buffers;    /* 1: a callback per device buffer (miniaudio's noFixedSizedCallback), 0 fixed periods */
     int32_t null_device;      /* 1: a null device (no sound, real timing: an app without a device), whatever the backend */
-    /* tests: a null device as a fake endpoint: `device` its id ("" "fake-endpoint"), on fake_bus
-       (IOQ_BUS_*), smallest period 3 ms, default 10 ms, exclusive allowed; fake_wake_us > 0: it
-       wakes at most that often (the times on a grid of that step, as a Bluetooth radio's bursts), so
-       a shorter period comes late, as WASAPI sees it, on the schedule's own clock (the same glitches
-       and policy steps on any machine) */
-    int32_t fake, fake_bus, fake_wake_us;
-    /* tests: a null or fake output applies this system volume (linear) as an exclusive output's */
-    int32_t test_volume_on;
-    float test_volume;
     int32_t paused;           /* 1: opened, not started: ioq_stream_start starts it (the app sets up what the
                                  callback needs from what opened: its rate, its buffer); every reopen
                                  after that starts it, and keep_running's null device waits for it too */
@@ -176,9 +169,6 @@ IOQ_API ioq_stream* ioq_stream_open(const ioq_stream_config* c, const ioq_callba
 IOQ_API void ioq_stream_close(ioq_stream* s);
 /* Starts a stream opened paused (on the service thread). IOQ_OK, or IOQ_ERR_OPEN (os_result: why). */
 IOQ_API int32_t ioq_stream_start(ioq_stream* s);
-/* Tests: a null or fake output's test system volume (as ioq_stream_config.test_volume_on and
- * .test_volume; on the service thread, then ramped over the next buffer). */
-IOQ_API void ioq_stream_test_volume(ioq_stream* s, int32_t on, float volume);
 /* 1: an output reads where the device plays (dev_pos / dev_us) at every callback, not every 8th. */
 IOQ_API void ioq_stream_measure(ioq_stream* s, int32_t on);
 
@@ -277,18 +267,6 @@ IOQ_API void ioq_rt_info(int32_t* service_rt, int32_t* timer_1ms, int32_t* power
 /* CPU time of the calling thread (us, wraps), for measurements of a callback's thread. Windows
  * counts it in the scheduler's ticks (15.6 ms): differences over seconds, not over a callback. */
 IOQ_API uint32_t ioq_thread_cpu_us(void);
-
-/* ---------------------------------------------------------------- tests (null devices) */
-
-/* Every every_n-th input callback (and, with output 1, output callback) comes up to max_late_us
- * late (the callback sleeps). 0 off. */
-IOQ_API void ioq_test_jitter(int32_t max_late_us, int32_t every_n, int32_t output);
-/* The null input gives a sine of hz at amplitude on every channel instead of silence. hz 0: silence. */
-IOQ_API void ioq_test_input(float hz, float amplitude);
-
-/* Self-tests: the timing, the policy, the event log and sessions on null devices and fake endpoints.
- * Writes a report (lines) into report; returns the failures. Not while the app uses the library. */
-IOQ_API int32_t ioq_selftest(char* report, int32_t report_size);
 
 /* ---------------------------------------------------------------- the policy, as functions (tests, apps) */
 

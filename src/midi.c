@@ -16,6 +16,9 @@
  */
 #include "ioquay_midi.h"
 #include "midi_internal.h"
+#ifdef IOQ_TESTING
+#include "ioquay_test.h"
+#endif
 #include "platform.h"
 #include "ioquay_util.h"
 
@@ -138,7 +141,7 @@ typedef struct {
 #endif
 } osdev;
 
-static ioq_lk g_table = IOQ_LK_INIT, g_deliver = IOQ_LK_INIT, g_test = IOQ_LK_INIT;
+static ioq_lk g_table = IOQ_LK_INIT, g_deliver = IOQ_LK_INIT;
 
 static struct {
     int inited;
@@ -156,8 +159,11 @@ static struct {
 #if defined(__APPLE__)
     MIDIClientRef client;
     MIDIPortRef port, port2; /* MIDI 1.0 bytes; MIDI 2.0 UMP */
-    MIDIEndpointRef test_src; /* tests: a virtual MIDI 2.0 source */
-    CFStringRef cf_name, cf_in, cf_in2, cf_test; /* the app's name, and its ports' */
+    CFStringRef cf_name, cf_in, cf_in2; /* the app's name, and its ports' */
+#ifdef IOQ_TESTING
+    MIDIEndpointRef test_src; /* ioq_test_ump_source: a virtual MIDI 2.0 source */
+    CFStringRef cf_test;
+#endif
     ioq_thread thread;
     CFRunLoopRef rl;
     volatile uint32_t ready, quit, changes;
@@ -325,7 +331,6 @@ static void set_live(mdev* d, int live) {
 int ioq_wms_init(void) { return 0; }
 void ioq_wms_shutdown(void) {}
 const char* ioq_wms_status(void) { return "this build has no Windows MIDI Services support"; }
-void ioq_wms_diagnostic(int on) { (void)on; }
 int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
     (void)out;
     (void)max;
@@ -338,6 +343,8 @@ int ioq_wms_open(const char* id, int slot, uint32_t session) {
     return IOQ_ERR_NOT_FOUND;
 }
 void ioq_wms_close(int slot) { (void)slot; }
+#ifdef IOQ_TESTING
+void ioq_wms_diagnostic(int on) { (void)on; }
 int ioq_wms_test_source(char* id_out, int max) {
     (void)id_out;
     (void)max;
@@ -348,6 +355,7 @@ int ioq_wms_test_send(const uint32_t* words, int n) {
     (void)n;
     return IOQ_ERR_NOT_FOUND;
 }
+#endif
 #endif
 
 static void CALLBACK winmm_cb(HMIDIIN h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2) {
@@ -547,7 +555,9 @@ static void mac_thread(void* arg) {
         M.cf_name = cf_named("");
         M.cf_in = cf_named(" input");
         M.cf_in2 = cf_named(" MIDI 2.0 input");
+#ifdef IOQ_TESTING
         M.cf_test = cf_named(" test MIDI 2.0 source");
+#endif
     }
     CFRunLoopRef rl = CFRunLoopGetCurrent();
     CFRetain(rl);
@@ -568,8 +578,10 @@ static void mac_thread(void* arg) {
     while (s == noErr && !__atomic_load_n(&M.quit, __ATOMIC_ACQUIRE)) {
         if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false) == kCFRunLoopRunFinished) ioq_sleep_ms(50);
     }
+#ifdef IOQ_TESTING
     if (M.test_src) MIDIEndpointDispose(M.test_src);
     M.test_src = 0;
+#endif
     if (M.port2) MIDIPortDispose(M.port2);
     M.port2 = 0;
     if (M.port) MIDIPortDispose(M.port);
@@ -1207,14 +1219,25 @@ IOQ_API uint32_t ioq_midi_events_lost(void) {
     return n;
 }
 
-/* ---- the test sink */
+IOQ_API uint32_t ioq_midi_sink_lost(void) {
+    lk(&g_deliver);
+    const uint32_t n = M.sink_lost;
+    ulk(&g_deliver);
+    return n;
+}
 
+/* ======================================================================== the test build */
+#ifdef IOQ_TESTING
+
+/* ---- the test sinks */
+
+static ioq_lk g_test = IOQ_LK_INIT;
 #define IOQ_TEST_SINK 65536
 static uint8_t g_tbuf[IOQ_TEST_SINK];
 static int g_tlen;
 
 /* all or none, as sv_midi_write: 0 when the packets do not fit */
-IOQ_API int32_t ioq_midi_test_sink(void* user, const uint8_t* packets, int32_t n) {
+IOQ_API int32_t ioq_test_midi_sink(void* user, const uint8_t* packets, int32_t n) {
     (void)user;
     lk(&g_test);
     const int fits = n > 0 && n <= IOQ_TEST_SINK - g_tlen;
@@ -1226,14 +1249,7 @@ IOQ_API int32_t ioq_midi_test_sink(void* user, const uint8_t* packets, int32_t n
     return fits ? n : 0;
 }
 
-IOQ_API uint32_t ioq_midi_sink_lost(void) {
-    lk(&g_deliver);
-    const uint32_t n = M.sink_lost;
-    ulk(&g_deliver);
-    return n;
-}
-
-IOQ_API int32_t ioq_midi_test_sink_read(uint8_t* out, int32_t max) {
+IOQ_API int32_t ioq_test_midi_sink_read(uint8_t* out, int32_t max) {
     if (!out || max <= 0) return 0;
     lk(&g_test);
     int c = g_tlen < max ? g_tlen : max;
@@ -1244,12 +1260,12 @@ IOQ_API int32_t ioq_midi_test_sink_read(uint8_t* out, int32_t max) {
     return c;
 }
 
-/* ---- the UMP test sink and test source */
+/* ---- the UMP test sink, and a MIDI 2.0 source to send into */
 
 static uint32_t g_tubuf[IOQ_TEST_SINK / 4];
 static int g_tulen;
 
-IOQ_API int32_t ioq_midi_test_ump_sink(void* user, const uint32_t* words, int32_t n) {
+IOQ_API int32_t ioq_test_ump_sink(void* user, const uint32_t* words, int32_t n) {
     (void)user;
     lk(&g_test);
     int c = n;
@@ -1262,7 +1278,7 @@ IOQ_API int32_t ioq_midi_test_ump_sink(void* user, const uint32_t* words, int32_
     return n;
 }
 
-IOQ_API int32_t ioq_midi_test_ump_sink_read(uint32_t* out, int32_t max) {
+IOQ_API int32_t ioq_test_ump_sink_read(uint32_t* out, int32_t max) {
     if (!out || max <= 0) return 0;
     lk(&g_test);
     int c = g_tulen < max ? g_tulen : max;
@@ -1273,7 +1289,7 @@ IOQ_API int32_t ioq_midi_test_ump_sink_read(uint32_t* out, int32_t max) {
     return c;
 }
 
-IOQ_API int32_t ioq_midi_test_ump_source(char* id_out, int32_t max) {
+IOQ_API int32_t ioq_test_ump_source(char* id_out, int32_t max) {
     if (!id_out || max <= 0) return IOQ_ERR_BAD_ARG;
     if (!ioq_midi_internal_inited()) return IOQ_ERR_NOT_INITIALISED;
 #if defined(_WIN32)
@@ -1293,7 +1309,7 @@ IOQ_API int32_t ioq_midi_test_ump_source(char* id_out, int32_t max) {
 #endif
 }
 
-IOQ_API int32_t ioq_midi_test_ump_send(const uint32_t* words, int32_t n) {
+IOQ_API int32_t ioq_test_ump_send(const uint32_t* words, int32_t n) {
     if (!words || n <= 0) return IOQ_ERR_BAD_ARG;
 #if defined(_WIN32)
     return ioq_wms_test_send(words, n);
@@ -1313,6 +1329,7 @@ IOQ_API int32_t ioq_midi_test_ump_send(const uint32_t* words, int32_t n) {
     return IOQ_ERR_NOT_FOUND;
 #endif
 }
+#endif
 
 int ioq_midi_internal_inited(void) {
     lk(&g_table);
