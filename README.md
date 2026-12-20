@@ -49,6 +49,8 @@ files that go beside the executable.
     build/Release/ioquay_check --list           # this computer's devices (nothing is opened)
 
 Before pushing, run `ci/local.sh`: CI's jobs on this commit, here (Windows, a Mac over ssh, Linux in Docker).
+Jobs from every repository's runs take turns through one queue per machine, a lane each, so runs at once don't slow each other down;
+`ci/local.sh --affected [<base>]` runs only the jobs whose inputs changed since `<base>` (default: upstream main), for iterating.
 `ci/common.sh` and `ci/local_lib.sh` are shared with the other repositories that run their CI this
 way: this repository is their source, the others copy them at a pinned commit (`ci/common.sh`).
 

@@ -3,10 +3,12 @@
 # with ci/common.sh, which says where they come from (ioquay's ci/) and how a copy is checked.
 #
 # A run tests the commit checked out (uncommitted changes are not in it: it says so). Every job
-# runs at once, each in a clean clone of the commit, its submodules from their URLs as on GitHub.
-# Runs never share a folder, so any number of them can run at once:
+# starts at once (and waits for its lane: the queue, below), each in a clean clone of the commit,
+# its submodules from their URLs as on GitHub. Runs never share a folder, so any number of them can
+# run at once:
 #   the run    an id of its own (<UTC time>-<pid>); its logs in <ci.work>/logs/<repo>-<commit>-<id>/
-#              (<job>.log, <job>.status: the exit status and the seconds it took)
+#              (<job>.log, <job>.status: the exit status, the seconds it took, the seconds it was
+#              queued)
 #   a job      runs in a slot: a clone kept between runs with its build caches (build/, target/,
 #              .ccache: the paths in $keep), so builds are incremental. The slot of job <job> is
 #              <ci.work>/<repo>/<job>, or <job>.2, <job>.3, ... when another run holds that one.
@@ -18,13 +20,34 @@
 #              (refs/ci/<id>/<job>, deleted after), never as a copy of files; one push at a time
 #              from this machine (<ci.work>/<repo>/push-mac.lock: pushes that make the same tags
 #              at once fail)
+#   the queue  every job but those in $light (a lint) runs in a lane of its resource, one job a lane,
+#              first come first served across every run of every repository on this machine, so
+#              runs at once take turns instead of slowing each other down (a job's log starts when
+#              its lane is free; ci/local.sh prints its place and its wait):
+#                docker   the linux jobs; lane i is CPUs 4i..4i+3 ($CI_CPUS: docker run's
+#                         --cpuset-cpus): Docker's CPUs in lanes of 4, on Windows less the windows lanes
+#                windows  the windows jobs: 2 lanes
+#                mac      the mac jobs: 2 lanes
+#              `git config --global ci.lanes.<resource> <n>` changes a number. The queue's folder is
+#              <ci.work>/../ci-queue (`git config ci.queue`): <resource>/t.<n> a job's ticket (n in
+#              order of arrival), <resource>/lane.<i> a lane held, each naming its run as a lease
+#              does, and taken over the same way when its run is gone.
 # ci.work is `git config ci.work` (default ~/.cache/ci-work). Builds and tests run 4 at once
 # (JOBS=4). A job that this machine cannot run ends SKIPPED (exit 77), which is not a pass.
 #
+# --affected [<base>] runs only the jobs whose inputs the commit changes since its merge base with
+# <base> (default: main's upstream), as ci/local.sh's ci_changed says: for iterating; a full run
+# (no --affected) is the one before a push.
+#
 # For ci/local.sh:
 #   keep="<path>..."                    the build caches a slot keeps (set before ci_init)
-#   ci_init "<jobs>" "<default jobs>" "$@"    [--fresh] [<job>...]; sets root name commit run logs
-#                                       work os ssh_cmd fresh want, and moves to the checkout
+#   light="<job>..."                    the jobs that take no lane (set before ci_init)
+#   ci_changed <job> <base>             (a function of ci/local.sh's, for --affected) whether the
+#                                       commit changes the job's inputs since <base>; ci_diff <base>
+#                                       <pathspec...> says it for paths
+#   ci_init "<jobs>" "<default jobs>" "$@"    [--fresh] [--affected [<base>] | <job>...]; sets root
+#                                       name commit run logs work queue os ssh_cmd fresh want, and
+#                                       moves to the checkout
 #   ci_wants <job>                      it is asked for
 #   ci_job <job> linux|windows|mac <command...> &
 #                                       the job of GitHub's runner of that OS (CI_RUNNER_OS: need
@@ -35,7 +58,8 @@
 #                                       ci_mac_stdin <job>, when ci/local.sh has one, gives the first
 #                                       lines of the Mac's script (secrets on ssh's stdin, never on a
 #                                       command line)
-#   wait; ci_summary                    the table, and exit 0 when every job passed
+#   wait; ci_summary                    the table (each job's time, and its wait in the queue),
+#                                       and exit 0 when every job passed
 
 ci_init() {
   local all="$1" default="$2" j
@@ -47,12 +71,24 @@ ci_init() {
   commit="$(git rev-parse HEAD)"
   fresh=0
   if [ "${1:-}" = --fresh ]; then fresh=1; shift; fi
-  want="${*:-$default}"
+  if [ "${1:-}" = --affected ]; then
+    if [ $# -gt 2 ] || case " $all --fresh " in *" ${2:-} "*) [ -n "${2:-}" ] ;; *) false ;; esac; then
+      echo "ci/local.sh: --affected [<base>]: a base (a commit), no job names, and --fresh before it" >&2
+      exit 2
+    fi
+    declare -F ci_changed > /dev/null || { echo "ci/local.sh: --affected: no ci_changed in ci/local.sh" >&2; exit 2; }
+    ci_affected "$all" "${2:-}"
+    [ -n "$want" ] || exit 0
+  else
+    want="${*:-$default}"
+  fi
   for j in $want; do
     case " $all " in *" $j "*) ;; *) echo "ci/local.sh: no job $j (jobs: $all)" >&2; exit 2 ;; esac
   done
   run="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  host="$(hostname)"
   work="$(git config --get ci.work || echo "$HOME/.cache/ci-work")"
+  queue="$(git config --get ci.queue || echo "$(dirname "$work")/ci-queue")"
   logs="$work/logs/$name-${commit:0:12}-$run"
   mkdir -p "$logs"
   if ! git diff --quiet --ignore-submodules=dirty HEAD --; then
@@ -63,30 +99,69 @@ ci_init() {
   if [ "$os" = windows ]; then ssh_cmd=/c/Windows/System32/OpenSSH/ssh.exe; else ssh_cmd=ssh; fi
   export JOBS=4
   trap 'kill 0 2> /dev/null' INT TERM
-  # (a job's lease ends with the job; one left by a job that was killed ends with the run)
-  trap 'ci_release_run "$work/$name"' EXIT
+  # (a job's lease, ticket and lane end with the job; those of a job that was killed, with the run)
+  trap 'ci_release_run "$work/$name"/*.lock "$queue"/*/*' EXIT
   echo "ci/local.sh: ${commit:0:12}, run $run, slots in $work/$name, logs in $logs"
   t_start=$(date +%s)
 }
 
 ci_wants() { case " $want " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
+# ci_affected <jobs> [<base>]: want: those of <jobs> whose inputs the commit changes since its merge
+# base with <base> (default: main's upstream), by ci_changed
+ci_affected() {
+  local j b="${2:-}" mb
+  [ -n "$b" ] || b="$(git rev-parse --abbrev-ref 'main@{upstream}' 2> /dev/null || echo origin/main)"
+  mb="$(git merge-base "$commit" "$b")" || { echo "ci/local.sh: no merge base with $b" >&2; exit 2; }
+  want=""
+  for j in $1; do
+    if ci_changed "$j" "$mb"; then want="$want $j"; fi
+  done
+  want="${want# }"
+  echo "ci/local.sh --affected: ${commit:0:12} since $b (${mb:0:12}): ${want:-no job (its inputs unchanged)}"
+}
+
+# ci_diff <base> <pathspec...>: the commit changes one of the paths since <base> (or git fails: then
+# the job runs)
+ci_diff() {
+  local b="$1"
+  shift
+  ! git diff --quiet "$b" "$commit" -- "$@"
+}
+
 # ci_take <lock>: the lock for this run, or a failure while another run holds it. A lock is a
-# folder made by mkdir (atomic) holding "<host> <pid> <run>"; one whose run is gone (no process of
-# its pid on its host) is taken over; one being made (no owner yet) or another host's is not.
-# (ci_take, ci_lease and ci_sync are the Mac's too, sent there as they are: bash 3.2.)
+# folder made by mkdir (atomic) holding "<host> <pid> <run>" (<pid>: the process of the job that
+# holds it); a stale one (ci_stale) is taken over.
+# (ci_take, ci_stale, ci_lease and ci_sync are the Mac's too, sent there as they are: bash 3.2.)
 ci_take() {
-  local host pid
-  if mkdir "$1" 2> /dev/null; then
-    echo "$(hostname) $$ $run" > "$1/owner"
+  local me
+  me="$(hostname) ${BASHPID:-$$} $run"
+  if mkdir "$1" 2> /dev/null || { ci_stale "$1" && mkdir "$1" 2> /dev/null; }; then
+    echo "$me" > "$1/owner"
     return 0
   fi
-  if read -r host pid _ 2> /dev/null < "$1/owner" && [ "$host" = "$(hostname)" ] && ! kill -0 "$pid" 2> /dev/null; then
-    rm -rf "$1"
-    ci_take "$1"
-    return
-  fi
   return 1
+}
+
+# ci_stale <lock>: its holder is gone (no process of its pid on this host), or it has had no owner
+# for over a minute (its maker was killed); then it is removed, as it was seen and by one process
+# at a time (<lock>.reap), so that two never take it over at once. Another host's is never stale.
+ci_stale() {
+  local o h pid
+  o="$(cat "$1/owner" 2> /dev/null)" || o=""
+  if [ -n "$o" ]; then
+    read -r h pid _ <<< "$o"
+    if [ "$h" != "$(hostname)" ] || kill -0 "$pid" 2> /dev/null; then return 1; fi
+  elif [ -z "$(find "$1" -maxdepth 0 -mmin +1 2> /dev/null)" ]; then
+    return 1
+  fi
+  # (a .reap left by a killed process goes after a minute)
+  [ -z "$(find "$1.reap" -maxdepth 0 -mmin +1 2> /dev/null)" ] || rmdir "$1.reap" 2> /dev/null || true
+  mkdir "$1.reap" 2> /dev/null || return 1
+  if [ "$(cat "$1/owner" 2> /dev/null)" = "$o" ] && { [ -n "$o" ] || [ -n "$(find "$1" -maxdepth 0 -mmin +1 2> /dev/null)" ]; }; then
+    rm -rf "$1"
+  fi
+  rmdir "$1.reap"
 }
 
 # ci_lease <dir>: the first slot of <dir> (<dir>, <dir>.2, ...) no other run holds, leased to this
@@ -105,12 +180,69 @@ ci_lease() {
   done
 }
 
-# ci_release_run <dir>: the leases this run still holds in <dir>
+# ci_release_run <lock...>: those this run still holds
 ci_release_run() {
   local l
-  for l in "$1"/*.lock; do
+  for l in "$@"; do
     if [ -f "$l/owner" ] && [ "$(cut -d' ' -f3 < "$l/owner")" = "$run" ]; then rm -rf "$l"; fi
   done
+}
+
+# ci_lanes <resource>: its number of lanes (see the top)
+ci_lanes() {
+  local n
+  if n="$(git config --get "ci.lanes.$1")"; then
+    if [ "$n" -ge 1 ] 2> /dev/null; then
+      echo "$n"
+      return
+    fi
+    echo "ci/local.sh: ci.lanes.$1 is $n, not a number of lanes: the default instead" >&2
+  fi
+  case "$1" in
+  docker)
+    n="$(docker info --format '{{.NCPU}}' 2> /dev/null)" && [ "$n" -ge 4 ] 2> /dev/null || n=4
+    n=$((n / 4))
+    [ "$os" != windows ] || n=$((n - $(ci_lanes windows)))
+    echo $((n < 1 ? 1 : n))
+    ;;
+  *) echo 2 ;;
+  esac
+}
+
+# ci_queue <job> <resource>: a lane of <resource> for the job, after the tickets before its own;
+# sets ticket and lane (their folders), and CI_CPUS for docker
+ci_queue() {
+  local j="$1" q="$queue/$2" lanes n=0 t ahead said="" t0 i
+  lanes="$(ci_lanes "$2")"
+  mkdir -p "$q"
+  for t in "$q"/t.*; do [ ! -d "$t" ] || [ "${t##*.}" -le "$n" ] || n="${t##*.}"; done
+  until mkdir "$q/t.$((n += 1))" 2> /dev/null; do :; done
+  ticket="$q/t.$n"
+  echo "$host ${BASHPID:-$$} $run $name $j" > "$ticket/owner"
+  t0=$(date +%s)
+  while :; do
+    ahead=0
+    for t in "$q"/t.*; do
+      if [ -d "$t" ] && [ "${t##*.}" -lt "$n" ] && ! ci_stale "$t"; then ahead=$((ahead + 1)); fi
+    done
+    [ "$ahead" -ge "$lanes" ] || break
+    if [ "$ahead" != "$said" ]; then
+      echo "  $j: waiting for a $2 lane: place $((ahead - lanes + 1)) in the queue, $(($(date +%s) - t0))s so far"
+      said="$ahead"
+    fi
+    sleep 3
+  done
+  i=0
+  until ci_take "$q/lane.$i"; do
+    i=$(((i + 1) % lanes))
+    if [ "$i" = 0 ]; then
+      [ -n "$said" ] || echo "  $j: its turn, but every $2 lane is still held: waiting for one"
+      said=lanes
+      sleep 1
+    fi
+  done
+  lane="$q/lane.$i"
+  if [ "$2" = docker ]; then export CI_CPUS="$((4 * i))-$((4 * i + 3))"; fi
 }
 
 # ci_sync <clone> <repository> <ref>: the run's commit in <clone>, clean but for the paths in $keep
@@ -187,11 +319,18 @@ MAC
 
 # ci_job <job> linux|windows|mac <command...>: see the top; run it in the background
 ci_job() {
-  local j="$1" where="$2" t0 rc=0
+  local j="$1" where="$2" t0 rc=0 res="" waited=0 ticket="" lane="" CI_CPUS=""
   shift 2
   ci_wants "$j" || return 0
+  case "$where:$os" in linux:*) res=docker ;; windows:windows) res=windows ;; mac:*) res=mac ;; esac
+  case " ${light:-} " in *" $j "*) res="" ;; esac
   t0=$(date +%s)
-  echo "  $j: started ($logs/$j.log)"
+  if [ -n "$res" ]; then
+    ci_queue "$j" "$res"
+    waited=$(($(date +%s) - t0))
+    t0=$(date +%s)
+  fi
+  echo "  $j: started${lane:+ on $res lane ${lane##*.}${CI_CPUS:+ (CPUs $CI_CPUS)}, ${waited}s queued} ($logs/$j.log)"
   # in a subshell in the background, waited for: set -e stays on in it (a `cmd || rc=$?` would turn
   # it off); a ( ) subshell, so that its EXIT trap (the slot's lease) runs: an asynchronous `case`
   # does not run one
@@ -214,18 +353,19 @@ ci_job() {
     esac
   ) > "$logs/$j.log" 2>&1 &
   wait $! || rc=$?
-  echo "$rc $(($(date +%s) - t0))" > "$logs/$j.status"
+  [ -z "$res" ] || ci_release_run "$lane" "$ticket"
+  echo "$rc $(($(date +%s) - t0)) $waited" > "$logs/$j.status"
   case "$rc" in 0) echo "  $j: passed" ;; 77) echo "  $j: SKIPPED (see its log)" ;; *) echo "  $j: FAILED (exit $rc)" ;; esac
 }
 
 ci_summary() {
-  local j rc secs r failed=0 total
+  local j rc secs waited r failed=0 total
   echo
-  printf '%-18s %-8s %s\n' job result time
+  printf '%-18s %-8s %-8s %s\n' job result time queued
   for j in $want; do
-    read -r rc secs < "$logs/$j.status" || { rc=1 secs=0; }
+    read -r rc secs waited < "$logs/$j.status" || { rc=1 secs=0 waited=0; }
     case "$rc" in 0) r=passed ;; 77) r=SKIPPED failed=1 ;; *) r=FAILED failed=1 ;; esac
-    printf '%-18s %-8s %dm%02ds\n' "$j" "$r" $((secs / 60)) $((secs % 60))
+    printf '%-18s %-8s %-8s %dm%02ds\n' "$j" "$r" "$((secs / 60))m$(printf %02d $((secs % 60)))s" $((waited / 60)) $((waited % 60))
   done
   total=$(($(date +%s) - t_start))
   echo "${commit:0:12}: $([ $failed = 0 ] && echo 'every job passed' || echo 'NOT every job passed') in $((total / 60))m$((total % 60))s; logs in $logs"
