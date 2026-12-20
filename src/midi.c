@@ -211,20 +211,29 @@ static void ring_push(int slot, const uint8_t* pk, int64_t t) {
 /* the input's delivery is current: open, and the same open (g_deliver held) */
 static int is_live(const mdev* d, uint32_t session) { return d->live && d->session == session; }
 
-/* n bytes of packets of an input (d, session) to the midi1 sink (g_deliver held): it takes all or
-   none; none (0) is the receiver's room full (sv_midi_write: the board's unsent MIDI), so they are
-   written again every millisecond while it drains, the lock let go of meanwhile (a sink switched in
-   between gets them; the previous one is no longer called; an input closed in between has them
-   dropped), for up to IOQ_MIDI_SINK_WAIT_MS; only past that are they lost, counted
-   (ioq_midi_sink_lost). Never a part of a batch. */
-static void to_midi1(const mdev* d, uint32_t session, const uint8_t* pk, int n) {
+/* k packets of a MIDI 1.0 input (d, session) to the sinks (g_deliver held): to midi1 when it is
+   set, else to ump as MIDI 1.0 in UMP (type 2, group 0). midi1 takes all or none; none (0) is the
+   receiver's room full (sv_midi_write: the board's unsent MIDI), so they are written again every
+   millisecond while it drains, the lock let go of meanwhile (sinks switched in between get them,
+   as they would have from the start; the previous ones are no longer called; an input closed in
+   between has them dropped), for up to IOQ_MIDI_SINK_WAIT_MS; only past that are they lost,
+   counted (ioq_midi_sink_lost). Never a part of a batch. */
+static void to_sinks(const mdev* d, uint32_t session, const uint8_t* pk, int k) {
     /* (by the clock: a 1 ms sleep is 15.6 ms on Windows without a 1 ms timer period, so 500 tries
        were 8 s) */
     const int64_t until = ioq_clock_us() + (int64_t)IOQ_MIDI_SINK_WAIT_MS * 1000;
-    while (M.midi1 && is_live(d, session)) {
-        if (M.midi1(M.user, pk, n) != 0) return;
+    while (is_live(d, session)) {
+        if (!M.midi1) {
+            if (M.ump) {
+                uint32_t w[64];
+                for (int j = 0; j < k; j++) w[j] = 0x20000000u | (uint32_t)pk[4 * j + 1] << 16 | (uint32_t)pk[4 * j + 2] << 8 | pk[4 * j + 3];
+                M.ump(M.user, w, k);
+            }
+            return;
+        }
+        if (M.midi1(M.user, pk, 4 * k) != 0) return;
         if (ioq_clock_us() >= until) {
-            M.sink_lost += (uint32_t)(n / 4);
+            M.sink_lost += (uint32_t)k;
             return;
         }
         ulk(&g_deliver);
@@ -243,7 +252,7 @@ static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int6
     if (is_live(d, session)) {
         while (n > 0 && is_live(d, session)) { /* (to_midi1 lets the lock go: the input may close) */
             int used = 0;
-            const int k = ioq_midi_parse(&d->parser, bytes, n, pk, 64, &used);
+            const int k = ioq_midi_parse(&d->parser, bytes, n, pk, 64, &used); /* (64: to_sinks' words) */
             bytes += used;
             n -= used;
             if (k == 0) break;
@@ -254,14 +263,7 @@ static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int6
             t_slot = slot;
             t_time = t;
             t_delivering = 1;
-            if (M.midi1) {
-                to_midi1(d, session, pk, 4 * k);
-            } else if (M.ump) {
-                /* MIDI 1.0 in UMP: type 2, group 0, the status and data bytes */
-                uint32_t w[64];
-                for (int j = 0; j < k; j++) w[j] = 0x20000000u | (uint32_t)pk[4 * j + 1] << 16 | (uint32_t)pk[4 * j + 2] << 8 | pk[4 * j + 3];
-                M.ump(M.user, w, k);
-            }
+            to_sinks(d, session, pk, k);
             t_delivering = 0;
         }
     }
