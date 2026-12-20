@@ -1,0 +1,61 @@
+/* SPDX-FileCopyrightText: 2026 Sorbet AI
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Prints every MIDI message from every input, as Universal MIDI Packets.
+ *   midi_monitor [seconds]   listens to the system's inputs
+ *   midi_monitor --demo      no hardware: feeds a note through a virtual input */
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ioquay_midi.h"
+#include "ioquay_util.h"
+
+/* On the MIDI driver's thread. Printing here is fine for a monitor; a synth would hand the words to
+ * its audio thread through a lock-free queue instead. */
+static int32_t on_ump(void* user, const uint32_t* words, int32_t n) {
+    (void)user;
+    int32_t slot = 0;
+    int64_t t_us = 0;
+    ioq_midi_current(&slot, &t_us);
+    printf("slot %d at %" PRId64 " us:", slot, t_us);
+    for (int32_t i = 0; i < n; i++) printf(" %08" PRIX32, words[i]);
+    printf("\n");
+    fflush(stdout);
+    return n;
+}
+
+int main(int argc, char** argv) {
+    int demo = argc > 1 && strcmp(argv[1], "--demo") == 0;
+    double seconds = !demo && argc > 1 ? atof(argv[1]) : 10.0;
+
+    /* No MIDI 1.0 sink: MIDI 1.0 inputs reach the UMP sink as MIDI 1.0 in UMP (type 2). */
+    ioq_midi_set_sinks(NULL, on_ump, NULL);
+
+    if (demo) {
+        const uint8_t note[] = {0x90, 60, 100, 0x80, 60, 0};
+        int32_t made = ioq_midi_inject("demo keyboard", note, (int32_t)sizeof note);
+        printf("%d messages\n", made);
+        ioq_midi_set_sinks(NULL, NULL, NULL);
+        ioq_midi_shutdown();
+        return made == 2 ? 0 : 1;
+    }
+
+    if (ioq_midi_init("ioquay example") != IOQ_OK) {
+        fprintf(stderr, "no MIDI system\n");
+        return 1;
+    }
+    int n = ioq_midi_count();
+    for (int i = 0; i < n; i++) {
+        ioq_midi_device d;
+        if (ioq_midi_get(i, &d) != IOQ_OK) continue;
+        int32_t r = ioq_midi_open(d.id);
+        printf("%s %s (%s)\n", r == IOQ_OK ? "listening to" : "could not open", d.name,
+               d.protocol == 2 ? "MIDI 2.0" : "MIDI 1.0");
+    }
+    int64_t until = ioq_clock_us() + (int64_t)(seconds * 1e6);
+    while (ioq_clock_us() < until) ioq_sleep_ms(100);
+    ioq_midi_set_sinks(NULL, NULL, NULL);
+    ioq_midi_shutdown();
+    return 0;
+}

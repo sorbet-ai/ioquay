@@ -36,16 +36,31 @@ The structs are the same in both. The shipped library has none of it (`ioquay_ch
 checks the shared library's exports).
 
 A build that is not CMake's (a Rust crate's build script) takes what the library needs from the
-system from `pkgconfig/<config>/ioquay.pc` (or `ioquay_testing.pc`) in the build folder: `Libs`,
-`Libs.private`, and on Windows `runtime_dir` and `runtime_files`, the Windows MIDI Services SDK's
-files that go beside the executable.
+system from `pkgconfig/<config>/ioquay.pc` (or `ioquay_testing.pc`) in the build folder: `Libs`
+(the static library, then the system's libraries it needs), and on Windows `runtime_dir` and
+`runtime_files`, the Windows MIDI Services SDK's files that go beside the executable.
+
+## Using it from another project
+
+- CMake, from the source: `FetchContent_Declare(ioquay GIT_REPOSITORY https://github.com/sorbet-ai/ioquay.git
+  GIT_TAG <commit> GIT_SUBMODULES_RECURSE TRUE)`, `FetchContent_MakeAvailable(ioquay)`, then link
+  `ioquay::static`. A project that adds ioquay builds only what it links: the options `IOQ_SHARED`,
+  `IOQ_OBJECTS`, `IOQ_TEST_BUILD` (the test build), `IOQ_CHECK` and `IOQ_INSTALL` are on in ioquay's
+  own build and off in another's.
+- CMake, installed: `cmake --install build --prefix <dir>` puts `ioquay::static` (and
+  `ioquay::shared`), the headers and `lib/cmake/ioquay` there: `find_package(ioquay 3 CONFIG
+  REQUIRED)` with `CMAKE_PREFIX_PATH=<dir>`. `lib/pkgconfig/ioquay.pc` is for other builds; on
+  Windows the Windows MIDI Services SDK's files are in `bin`, to go beside the app's executable.
+- `examples/` is such a project, written from outside with the public API only: `list_devices`,
+  `tone`, `midi_monitor`. The tests build it both ways and run it (`ioquay.examples.package`,
+  `ioquay.examples.source`).
 
 ## Build and test
 
     git submodule update --init
     cmake -S . -B build
     cmake --build build --config Release
-    ctest --test-dir build -C Release        # the self-tests (null and fake backends only), the shipped library's exports
+    ctest --test-dir build -C Release        # the self-tests (null and fake backends only), the shipped library's exports, the examples
     build/Release/ioquay_check --list           # this computer's devices (nothing is opened)
 
 Before pushing, run `ci/local.sh`: CI's jobs on this commit, here (Windows, a Mac over ssh, Linux in Docker).

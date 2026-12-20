@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a struct or a function below changes. */
-#define IOQ_API_VERSION 2
+#define IOQ_API_VERSION 3
 
 /* backends (ioq_init) */
 #define IOQ_BACKEND_SYSTEM 0 /* WASAPI, Core Audio, ALSA */
