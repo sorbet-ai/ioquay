@@ -61,7 +61,8 @@ typedef struct ioq_ring {
     volatile uint32_t r; /* frames read (wraps); only the consumer stores it */
 } ioq_ring;
 
-IOQ_API int ioq_ring_init(ioq_ring* rb, uint32_t min_frames); /* 0 ok */
+#define IOQ_RING_MAX (1u << 30) /* frames at most */
+IOQ_API int ioq_ring_init(ioq_ring* rb, uint32_t min_frames); /* 0 ok; -1: no memory, or more than IOQ_RING_MAX */
 IOQ_API void ioq_ring_free(ioq_ring* rb);
 IOQ_API uint32_t ioq_ring_fill(ioq_ring* rb);                                     /* either side */
 IOQ_API uint32_t ioq_ring_write(ioq_ring* rb, const float* src, uint32_t frames); /* producer; frames written */

@@ -9,6 +9,8 @@
 /* ---------------------------------------------------------------- ring */
 
 IOQ_API int ioq_ring_init(ioq_ring* rb, uint32_t min_frames) {
+    memset(rb, 0, sizeof(*rb));
+    if (min_frames > IOQ_RING_MAX) return -1; /* (a larger power of two overflows the index arithmetic) */
     uint32_t cap = 64;
     while (cap < min_frames) cap <<= 1;
     rb->buf = (float*)calloc((size_t)cap * 2, sizeof(float));

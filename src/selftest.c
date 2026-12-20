@@ -53,6 +53,9 @@ static void test_ring(void) {
     ioq_ring_skip(&r, 1000);
     check(ioq_ring_fill(&r) == 0, "ring: skip empties");
     ioq_ring_free(&r);
+    check(ioq_ring_init(&r, IOQ_RING_MAX + 1) == -1 && r.buf == NULL, "ring: more than 2^30 frames refused (it looped forever)");
+    check(ioq_ring_init(&r, 0) == 0 && r.cap == 64, "ring: the smallest is 64 frames");
+    ioq_ring_free(&r);
 }
 
 static void test_evq(void) {
