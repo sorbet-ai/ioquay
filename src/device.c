@@ -920,6 +920,7 @@ static void begin_session(ioq_stream* s) {
     ioq_st(&s->tid, 0);
     ioq_st(&s->rt, 0);
     ioq_st(&s->lost_evt, 0);
+    ioq_st(&s->want_reopen, 0); /* (a reopen asked of the device before is done: this is a new one) */
     ioq_st(&s->learned_pub, (uint32_t)s->pol.learned);
     ioq_st(&s->tried_pub, (uint32_t)s->pol.tried);
     float v = 1.0f;
@@ -1512,6 +1513,25 @@ IOQ_API void ioq_test_stream_volume(ioq_stream* s, int32_t on, float volume) {
     if (!G.inited || !s) return;
     test_volume_req q = {s, on, volume};
     run_on_service(do_test_volume, &q);
+}
+
+typedef struct {
+    ioq_stream* s;
+    int32_t storm;
+} test_fail_req;
+
+/* (the service thread stops the device as an unplug does: the device's stopped notification) */
+static void do_test_fail(void* arg) {
+    const test_fail_req* q = (const test_fail_req*)arg;
+    if (!q->s->dev_open || q->s->on_null) return;
+    if (q->storm) ioq_st(&q->s->want_reopen, RE_STORM);
+    ma_device_stop(&q->s->dev);
+}
+
+IOQ_API void ioq_test_stream_fail(ioq_stream* s, int32_t storm) {
+    if (!G.inited || !s) return;
+    test_fail_req q = {s, storm};
+    run_on_service(do_test_fail, &q);
 }
 
 IOQ_API void ioq_test_late_buffers(int32_t late_us, int32_t every_n, int32_t output) {

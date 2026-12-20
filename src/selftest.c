@@ -329,6 +329,33 @@ static void test_null_session(void) {
     check(st.state == IOQ_STREAM_FAILED && p->fn_calls > 3 && (p->flags & IOQ_BLOCK_NO_DEVICE), "null: keep_running runs the callback without it");
     ioq_stream_close(s);
 
+    /* a device that fails just after a glitch storm asked for a reopen: reopened once (the failure's
+       reopen ends the storm's request), not twice */
+    {
+        c = out_config(256, 0);
+        c.keep_running = 1;
+        s = ioq_stream_open(&c, &cb);
+        ioq_sleep_ms(50);
+        ioq_test_stream_fail(s, 1);
+        ioq_sleep_ms(150);
+        ioq_stream_status_get(s, &st);
+        int back = 0, storm = 0;
+        static ioq_event all[512];
+        const int n = ioq_events(0, all, 512);
+        for (int i = 0; i < n; i++) {
+            if (all[i].stream != ioq_stream_number(s) || all[i].type != IOQ_EV_REOPEN) continue;
+            if (all[i].a == 3) back++;
+            if (all[i].a == 1) storm++;
+        }
+        char what[200];
+        snprintf(what, sizeof(what), "null: a failure right after a storm's request: reopened once (recoveries %u, %d at once, %d for the storm)", st.recoveries, back, storm);
+        check(st.state == IOQ_STREAM_RUNNING && st.recoveries == 1 && back == 1 && storm == 0, what);
+        ioq_stream_close(s);
+        c = out_config(256, 0);
+        snprintf(c.device, sizeof(c.device), "%s", "no such device");
+        c.keep_running = 1;
+    }
+
     /* opened paused and keep_running on a device that is not there: no callback until started */
     p->fn_calls = 0;
     c.paused = 1;

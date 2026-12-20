@@ -47,6 +47,9 @@ IOQ_API void ioq_test_stream_volume(ioq_stream* s, int32_t on, float volume);
  * ("fake-endpoint" at ioq_init), and a call is the default changing to it, as the system's watch
  * reports it: a stream on "" follows it (on the service thread; returns once it is set). */
 IOQ_API void ioq_test_default_output(const char* id);
+/* The stream's device fails, as when it is unplugged (its stopped notification); storm 1: a glitch
+ * storm asked for a reopen just before. (On the service thread; the stream's upkeep sees it next.) */
+IOQ_API void ioq_test_stream_fail(ioq_stream* s, int32_t storm);
 
 /* Null devices (IOQ_BACKEND_NULL): every every_n-th buffer of an input (and, with output 1, of an
  * output) comes late_us late (rounded to milliseconds): the device thread sleeps before the
