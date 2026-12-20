@@ -8,6 +8,7 @@
 #include "ioquay_util.h"
 #include "midi_internal.h"
 #include "packets.h"
+#include "platform.h"
 #include "policy.h"
 
 #include <math.h>
@@ -88,6 +89,22 @@ static void test_packets(void) {
           "packets: a packet that began in the block before and holds this one's first frame: its flag given once, here");
     const int32_t f3 = ioq_pktq_take(&q, 768, 256, 48000, &pos, &us);
     check(f3 == 0 && pos == 0 && us == 0, "packets: a block no packet holds: position and time not known");
+}
+
+static int fake_card_id(int card, char* out, int size) {
+    if (card != 1) return 0;
+    snprintf(out, (size_t)size, "%s", "Device");
+    return 1;
+}
+
+/* Linux's device ids: a card by its own id, not by its index (which follows the plug order) */
+static void test_alsa_ids(void) {
+    char a[64], b[64], c[64];
+    ioq_p_alsa_stable_id(":1,0", fake_card_id, a, (int)sizeof(a));
+    ioq_p_alsa_stable_id("default", fake_card_id, b, (int)sizeof(b));
+    ioq_p_alsa_stable_id(":7,3", fake_card_id, c, (int)sizeof(c));
+    check(strcmp(a, "CARD=Device,DEV=0") == 0 && strcmp(b, "default") == 0 && strcmp(c, ":7,3") == 0,
+          "ids: an ALSA card by its id (CARD=Device,DEV=0), not its index; other ids as they are");
 }
 
 static void test_timing(void) {
@@ -580,6 +597,7 @@ IOQ_API int32_t ioq_selftest(char* report, int32_t report_size) {
     test_ring();
     test_evq();
     test_packets();
+    test_alsa_ids();
     test_timing();
     test_policy();
     test_uninitialised();

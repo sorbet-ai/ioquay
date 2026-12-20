@@ -66,7 +66,8 @@ extern "C" {
 /* One device of the last enumeration. Every field 4 bytes wide (no padding). */
 typedef struct ioq_device {
     char name[256];          /* NUL terminated */
-    char id[256];            /* stable: WASAPI endpoint id, Core Audio UID, ALSA name; else the name */
+    char id[256];            /* stable: WASAPI endpoint id, Core Audio UID; ALSA, CARD=<the card's id>,DEV=<n>
+                                or a plugin's name ("default", "pipewire"); else the name */
     int32_t capture;         /* 1 an input, 0 an output */
     int32_t is_default;      /* the system's default of its kind */
     int32_t bus;             /* IOQ_BUS_* */

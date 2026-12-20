@@ -33,6 +33,17 @@ static int hex4(const char* s, int32_t* out) {
     return 1;
 }
 
+void ioq_p_alsa_stable_id(const char* alsa, int (*card_id)(int card, char* out, int size), char* out, int size) {
+    int card = -1, dev = -1;
+    char tail = 0, cid[64];
+    if (size <= 0) return;
+    if (sscanf(alsa, ":%d,%d%c", &card, &dev, &tail) == 2 && card >= 0 && dev >= 0 && card_id(card, cid, (int)sizeof(cid))) {
+        snprintf(out, (size_t)size, "CARD=%s,DEV=%d", cid, dev);
+        return;
+    }
+    snprintf(out, (size_t)size, "%s", alsa);
+}
+
 /* ======================================================================== Windows */
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -716,10 +727,27 @@ void ioq_p_signal_free(void* h) {
 
 uint32_t ioq_p_thread_id(void) { return (uint32_t)(uintptr_t)pthread_self(); }
 
+#if defined(__APPLE__)
 void ioq_p_id_text(const void* native_id, char* out, int size) {
     if (size <= 0) return;
     snprintf(out, (size_t)size, "%s", (const char*)native_id);
 }
+#else
+/* /proc/asound/card<N>/id: the card's own name for itself ("PCH", "Device", "Device_1") */
+static int proc_card_id(int card, char* out, int size) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/asound/card%d/id", card);
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    const int ok = fgets(out, size, f) != NULL;
+    fclose(f);
+    if (!ok) return 0;
+    out[strcspn(out, "\r\n")] = 0;
+    return out[0] != 0;
+}
+
+void ioq_p_id_text(const void* native_id, char* out, int size) { ioq_p_alsa_stable_id((const char*)native_id, proc_card_id, out, size); }
+#endif
 
 /* Core Audio's HAL IO thread is real time already (time-constraint policy); ALSA's thread runs at
  * the priority miniaudio gives it */

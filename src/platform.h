@@ -44,8 +44,12 @@ int ioq_p_power_throttling_off(void);
 
 /* A device's own id (native_id), as miniaudio holds it: Windows, a WASAPI endpoint id (wide);
  * macOS, a Core Audio device UID; Linux, an ALSA device name. */
-/* the id as text (UTF-8) */
+/* the id as text (UTF-8): stable across restarts and replugs (Linux: ioq_p_alsa_stable_id) */
 void ioq_p_id_text(const void* native_id, char* out, int size);
+/* An ALSA id of miniaudio's enumeration as stable text: ":<card>,<dev>" (the card's index, which
+ * follows the order the cards came in) as "CARD=<the card's id>,DEV=<dev>" (card_id: the card's
+ * id, /proc/asound/card<N>/id; 0 when unknown), any other id as it is. */
+void ioq_p_alsa_stable_id(const char* alsa, int (*card_id)(int card, char* out, int size), char* out, int size);
 /* How the device is connected (IOQ_BUS_*) and the USB device it is on (vid, pid 0 when not known).
  *   Windows: its device tree (BTHENUM, BTHHFENUM, BTHLEDevice, USB, HDAUDIO, ...) and, for
  *            Bluetooth, the kernel streaming filter it is connected to.
