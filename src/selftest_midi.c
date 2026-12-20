@@ -543,10 +543,28 @@ static void test_same_names(void) {
     ioq_midi_refresh();
 }
 
+#if defined(_WIN32)
+/* a Windows MIDI Services endpoint's MIDI 1.0 ports and the WinMM inputs: linked by number and name */
+static void test_wms_link(void) {
+    static ioq_wms_endpoint e;
+    memset(&e, 0, sizeof(e));
+    e.midi1_count = 1;
+    e.midi1_number[0] = 1;
+    snprintf(e.midi1_name[0], sizeof(e.midi1_name[0]), "%s", "Keys");
+    check(ioq_wms_port_is(&e, 0, 1, "Keys") && !ioq_wms_port_is(&e, 0, 0, "Keys") && !ioq_wms_port_is(&e, 0, 1, "Pads"),
+          "midi 2.0: a WinMM input is an endpoint's port by its number and its name, not by either alone");
+    snprintf(e.midi1_name[0], sizeof(e.midi1_name[0]), "%s", "A port name longer than thirty-one characters");
+    check(ioq_wms_port_is(&e, 0, 1, "A port name longer than thirty-o"), "midi 2.0: WinMM's name cut to 31 characters still matches");
+}
+#endif
+
 void ioq_selftest_midi(void (*say_fn)(const char* fmt, ...), void (*check_fn)(int ok, const char* what)) {
     say = say_fn;
     check = check_fn;
     test_parser();
+#if defined(_WIN32)
+    test_wms_link();
+#endif
     if (ioq_midi_internal_has_sink()) {
         check(0, "midi: a sink is set (the library is in use): inject and swap skipped");
     } else {

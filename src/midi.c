@@ -403,6 +403,14 @@ static void winmm_interface(UINT i, char* out, int size) {
     if (WideCharToMultiByte(CP_UTF8, 0, path, -1, out, size, NULL, NULL) <= 0) out[0] = 0;
 }
 
+/* the WinMM input (index, name) is the endpoint's j-th MIDI 1.0 port: the port number and the name
+ * both (WinMM's name is the port's cut to 31 characters); a name alone is no link: another device
+ * may carry it */
+int ioq_wms_port_is(const ioq_wms_endpoint* e, int j, unsigned index, const char* name) {
+    const char* pn = e->midi1_name[j];
+    return e->midi1_number[j] == (int)index && pn[0] && strncmp(name, pn, 31) == 0 && (strlen(name) >= 31 || strcmp(name, pn) == 0);
+}
+
 static int os_enumerate(osdev* out, int max) {
     UINT n = midiInGetNumDevs();
     int k = 0;
@@ -453,7 +461,7 @@ static int os_enumerate(osdev* out, int max) {
         out[k].link[0] = 0;
         for (int j = 0; j < e[i].midi1_count; j++) {
             for (int w = 0; w < nwinmm; w++) {
-                if ((int)out[w].index == e[i].midi1_number[j] || (e[i].midi1_name[j][0] && strcmp(out[w].name, e[i].midi1_name[j]) == 0)) {
+                if (ioq_wms_port_is(&e[i], j, out[w].index, out[w].name)) {
                     copy_str(out[w].link, e[i].id, sizeof(out[w].link));
                     copy_str(out[k].link, e[i].id, sizeof(out[k].link));
                 }
