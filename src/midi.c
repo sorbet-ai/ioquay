@@ -177,9 +177,8 @@ static struct {
     CFStringRef cf_test;
 #endif
     ioq_thread thread;
-    CFRunLoopRef rl;
-    volatile uint32_t ready, quit, changes;
-    OSStatus status;
+    void* started;          /* set once the thread made the client (or could not) */
+    volatile uint32_t ready; /* 0 starting, 1 the client is there, 2 it could not be made (the thread returned) */
 #endif
 } M;
 
@@ -579,12 +578,6 @@ static void mac_read_ump(const MIDIEventList* el, void* conn_ref) {
     if (n) ioq_midi_deliver_ump(slot, session, buf, n, t ? t : now_us());
 }
 
-static void mac_notify(const MIDINotification* m, void* ref) {
-    (void)m;
-    (void)ref;
-    __atomic_add_fetch(&M.changes, 1u, __ATOMIC_ACQ_REL);
-}
-
 static void mac_timer(CFRunLoopTimerRef t, void* info) {
     (void)t;
     (void)info;
@@ -609,59 +602,52 @@ static void mac_thread(void* arg) {
 #endif
     }
     CFRunLoopRef rl = CFRunLoopGetCurrent();
-    CFRetain(rl);
-    M.rl = rl;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    OSStatus s = MIDIClientCreate(M.cf_name, mac_notify, NULL, &M.client);
+    OSStatus s = MIDIClientCreate(M.cf_name, NULL, NULL, &M.client);
     if (s == noErr) s = MIDIInputPortCreate(M.client, M.cf_in, mac_read, NULL, &M.port);
 #pragma clang diagnostic pop
     if (s == noErr) {
         s = MIDIInputPortCreateWithProtocol(M.client, M.cf_in2, kMIDIProtocol_2_0, &M.port2,
                                             ^(const MIDIEventList* el, void* conn) { mac_read_ump(el, conn); });
     }
-    M.status = s;
+    if (s != noErr) {
+        if (M.port2) MIDIPortDispose(M.port2);
+        if (M.port) MIDIPortDispose(M.port);
+        if (M.client) MIDIClientDispose(M.client);
+        M.port2 = M.port = 0;
+        M.client = 0;
+        __atomic_store_n(&M.ready, 2u, __ATOMIC_RELEASE);
+        ioq_p_signal_set(M.started);
+        return;
+    }
+    /* (a timer far off keeps the run loop from running out of sources) */
     CFRunLoopTimerRef keep = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1e7, 1e7, 0, 0, mac_timer, NULL);
     CFRunLoopAddTimer(rl, keep, kCFRunLoopDefaultMode);
-    __atomic_store_n(&M.ready, s == noErr ? 1u : 2u, __ATOMIC_RELEASE);
-    while (s == noErr && !__atomic_load_n(&M.quit, __ATOMIC_ACQUIRE)) {
-        if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false) == kCFRunLoopRunFinished) ioq_sleep_ms(50);
-    }
-#ifdef IOQ_TESTING
-    if (M.test_src) MIDIEndpointDispose(M.test_src);
-    M.test_src = 0;
-#endif
-    if (M.port2) MIDIPortDispose(M.port2);
-    M.port2 = 0;
-    if (M.port) MIDIPortDispose(M.port);
-    if (M.client) MIDIClientDispose(M.client);
-    M.port = 0;
-    M.client = 0;
-    CFRunLoopRemoveTimer(rl, keep, kCFRunLoopDefaultMode);
-    CFRelease(keep);
-    M.rl = NULL;
-    CFRelease(rl);
+    __atomic_store_n(&M.ready, 1u, __ATOMIC_RELEASE);
+    ioq_p_signal_set(M.started);
+    for (;;) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1e6, false);
 }
 
 /* The client lives as long as the process (as Windows MIDI Services' worker does): a CoreMIDI
  * client created again in a process that disposed one can fail (a CI runner's headless CoreMIDI
  * refused it: "the system's MIDI set up" after an earlier init and shutdown in the same process).
  * A shutdown closes every input (ioq_midi_shutdown forgets them all) and keeps the client and its
- * thread; the next init takes them up again. */
+ * thread; the next init takes them up again. The wait for the client is bounded: a thread still
+ * making it when the wait ends is left to finish (a later init finds it ready), never joined. */
 static int32_t os_init(void) {
-    if (M.thread && __atomic_load_n(&M.ready, __ATOMIC_ACQUIRE) == 1) return IOQ_OK;
-    M.ready = 0;
-    M.quit = 0;
+    const uint32_t r = __atomic_load_n(&M.ready, __ATOMIC_ACQUIRE);
+    if (M.thread && r == 1) return IOQ_OK;
+    if (M.thread && r == 0) return IOQ_ERR_MIDI_SYSTEM; /* (still making it) */
+    if (M.thread) ioq_p_thread_join(M.thread); /* (it could not: it has returned) */
+    M.thread = NULL;
+    if (!M.started && !(M.started = ioq_p_signal_new())) return IOQ_ERR_MIDI_SYSTEM;
+    ioq_p_signal_wait(M.started, 0); /* (an earlier thread's signal, unwaited) */
+    __atomic_store_n(&M.ready, 0u, __ATOMIC_RELEASE);
     M.thread = ioq_p_thread_start(mac_thread, NULL);
     if (!M.thread) return IOQ_ERR_MIDI_SYSTEM;
-    for (int i = 0; i < 5000 && !__atomic_load_n(&M.ready, __ATOMIC_ACQUIRE); i++) ioq_sleep_ms(1);
-    if (__atomic_load_n(&M.ready, __ATOMIC_ACQUIRE) != 1) {
-        __atomic_store_n(&M.quit, 1u, __ATOMIC_RELEASE);
-        ioq_p_thread_join(M.thread);
-        M.thread = NULL;
-        return IOQ_ERR_MIDI_SYSTEM;
-    }
-    return IOQ_OK;
+    ioq_p_signal_wait(M.started, 5000);
+    return __atomic_load_n(&M.ready, __ATOMIC_ACQUIRE) == 1 ? IOQ_OK : IOQ_ERR_MIDI_SYSTEM;
 }
 
 static void os_shutdown(void) {
