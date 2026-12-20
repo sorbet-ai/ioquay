@@ -163,6 +163,7 @@ static struct {
 
     ioq_event evlog[IOQ_EVLOG];
     uint32_t ev_seq, ev_lost;
+    uint32_t ev_first; /* the first number this init logs (the numbering carries over a re-init, the log does not) */
     int64_t ev_last_t;
 
     /* the system's changes (platform.h's watch): the default output's, the default input's, the
@@ -1318,6 +1319,7 @@ IOQ_API int32_t ioq_init(int32_t backend) {
     if (G.inited) return IOQ_OK;
     memset(&G, 0, sizeof(G));
     G.ev_seq = G_kept.ev_seq;
+    G.ev_first = G.ev_seq + 1;
     G.ev_lost = G_kept.ev_lost;
     G.devices_gen = G_kept.devices_gen;
     G.next_number = G_kept.next_number;
@@ -1498,7 +1500,7 @@ IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out) {
 IOQ_API int32_t ioq_events(uint32_t after_seq, ioq_event* out, int32_t max) {
     if (!G.inited || !out || max <= 0) return 0;
     ioq_p_lock(&g_lock);
-    uint32_t first = G.ev_seq > IOQ_EVLOG ? G.ev_seq - IOQ_EVLOG + 1 : 1;
+    uint32_t first = G.ev_seq >= G.ev_first + IOQ_EVLOG ? G.ev_seq - IOQ_EVLOG + 1 : G.ev_first;
     if (after_seq + 1 > first) first = after_seq + 1;
     int32_t n = 0;
     for (uint32_t q = first; q <= G.ev_seq && n < max; q++) out[n++] = G.evlog[(q - 1) % IOQ_EVLOG];

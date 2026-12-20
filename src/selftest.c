@@ -462,8 +462,12 @@ static void test_null_session(void) {
     s = ioq_stream_open(&c, &cb);
     ioq_event e1;
     const int got = ioq_events(seq, &e1, 1);
-    check(got == 1 && e1.seq == seq + 1 && ioq_enumerate() == gen && ioq_stream_number(s) > 1,
-          "null: after a shutdown and an init, an event cursor still works, the generation and the stream numbers go on");
+    static ioq_event all[512];
+    const int n_all = ioq_events(0, all, 512);
+    int only_new = n_all >= 1;
+    for (int i = 0; i < n_all; i++) only_new = only_new && all[i].seq > seq && all[i].type != 0;
+    check(got == 1 && e1.seq == seq + 1 && only_new && ioq_enumerate() == gen && ioq_stream_number(s) > 1,
+          "null: after a shutdown and an init, an event cursor still works (from 0: only this init's events), the generation and the stream numbers go on");
     ioq_stream_close(s);
     free(p);
     ioq_shutdown();
