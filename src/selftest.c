@@ -137,12 +137,12 @@ static void test_timing(void) {
 static void test_policy(void) {
     ioq_policy p;
     memset(&p, 0, sizeof(p));
-    ioq_policy_device(&p, "wired", IOQ_BUS_USB, 0);
+    ioq_policy_device(&p, "wired", IOQ_BUS_USB);
     check(ioq_policy_frames(&p, 256, 144, 480) == 256, "policy: a wired device plays the buffer asked");
     check(ioq_policy_frames(&p, 0, 144, 480) == 144, "policy: 0 asks the device's smallest");
     check(ioq_policy_frames(&p, 64, 144, 480) == 144, "policy: at least the device's smallest");
     check(ioq_policy_glitch(&p, 0, 256) == IOQ_POLICY_NONE && ioq_policy_glitch(&p, 1, 256) == IOQ_POLICY_NONE, "policy: a wired device's glitches change nothing");
-    ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH, 0);
+    ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH);
     check(ioq_policy_frames(&p, 128, 144, 480) == 480, "policy: Bluetooth starts at the default period");
     check(ioq_policy_note(&p, 1) == IOQ_NOTE_BT_FLOOR && ioq_policy_note(&p, 0) == IOQ_NOTE_NONE, "policy: Bluetooth's note");
     const int64_t s = 1000000000ll;
@@ -154,27 +154,34 @@ static void test_policy(void) {
     check(ioq_policy_glitch(&p, 51 * s, 960) == IOQ_POLICY_SHARED && ioq_policy_shared_only(&p) && p.tried == 960,
           "policy: past twice the default period it plays shared");
     check(ioq_policy_note(&p, 1) == IOQ_NOTE_BT_SHARED, "policy: and says so");
-    ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH, 0);
+    ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH);
     check(ioq_policy_shared_only(&p), "policy: the same device keeps what it learned");
-    ioq_policy_device(&p, "bt2", IOQ_BUS_BLUETOOTH, 960);
-    check(!ioq_policy_shared_only(&p) && ioq_policy_frames(&p, 128, 144, 480) == 480, "policy: another device starts with nothing (the app's memory is the first device's)");
-    ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH, 960);
+    ioq_policy_device(&p, "bt2", IOQ_BUS_BLUETOOTH);
+    check(!ioq_policy_shared_only(&p) && ioq_policy_frames(&p, 128, 144, 480) == 480, "policy: another device starts with nothing");
+    ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH);
     check(ioq_policy_shared_only(&p), "policy: back on a device, what it learned there (A, B, A)");
     {
         char id[16];
         for (int i = 0; i < IOQ_POLICY_DEVICES + 1; i++) {
             snprintf(id, sizeof(id), "bt-%d", i);
-            ioq_policy_device(&p, id, IOQ_BUS_BLUETOOTH, 0);
+            ioq_policy_device(&p, id, IOQ_BUS_BLUETOOTH);
             p.learned = 960 + i;
         }
-        ioq_policy_device(&p, "bt-1", IOQ_BUS_BLUETOOTH, 0);
+        ioq_policy_device(&p, "bt-1", IOQ_BUS_BLUETOOTH);
         const int recent = p.learned;
-        ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH, 0);
+        ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH);
         check(recent == 961 && p.learned == 0, "policy: the last IOQ_POLICY_DEVICES devices kept, the oldest gone");
     }
     memset(&p, 0, sizeof(p));
-    ioq_policy_device(&p, "bt2", IOQ_BUS_BLUETOOTH, 960);
-    check(!ioq_policy_shared_only(&p) && ioq_policy_frames(&p, 128, 144, 480) == 960, "policy: the first device takes what the app kept for it");
+    ioq_policy_learned(&p, "bt2", 960);
+    ioq_policy_device(&p, "bt2", IOQ_BUS_BLUETOOTH);
+    check(!ioq_policy_shared_only(&p) && ioq_policy_frames(&p, 128, 144, 480) == 960, "policy: a device takes what the app kept for it");
+    memset(&p, 0, sizeof(p));
+    ioq_policy_learned(&p, "bt2", 960);
+    ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH);
+    check(ioq_policy_frames(&p, 128, 144, 480) == 480, "policy: the app's memory is its device's alone: another device first starts with nothing");
+    ioq_policy_device(&p, "bt2", IOQ_BUS_BLUETOOTH);
+    check(ioq_policy_frames(&p, 128, 144, 480) == 960, "policy: and its device, opened later, takes it");
     check(ioq_exclusive_period(128, 144, 480, IOQ_BUS_BLUETOOTH, -1) == 480 && ioq_exclusive_period(0, 0, 0, IOQ_BUS_USB, 0) == 16,
           "policy: ioq_exclusive_period");
     /* IAudioClient3: the smallest min + k * fundamental at least the period asked */
@@ -580,7 +587,8 @@ static void test_fake_session(void) {
 
     /* every 40 ms: past twice the default period, shared */
     t.wake_us = 40000;
-    c.learned = 960; /* (what the app kept from the first stream) */
+    c.learned = 960; /* (what the app kept from the first stream, on its device) */
+    snprintf(c.learned_device, sizeof(c.learned_device), "fake-endpoint");
     s = ioq_test_stream_open(&c, &cb, &t);
     check(wait_for(s, went_shared, 3000), "fake: glitching at 960, it plays shared");
     check(first_policy(ioq_stream_number(s), -1, 960), "fake: the app's memory opened it at 960");
@@ -628,6 +636,31 @@ static void test_fake_session(void) {
     }
     ioq_stream_close(s);
     ioq_test_default_output("fake-endpoint");
+
+    /* the app's memory is for another device than the default the stream opens on: the default
+       starts with nothing (its first step from its default period, 480), and the remembered
+       device, once the default moves to it, opens at the app's 960 and plays clean there */
+    t.wake_us = 20000;
+    snprintf(c.learned_device, sizeof(c.learned_device), "fake-bt2");
+    s = ioq_test_stream_open(&c, &cb, &t);
+    check(wait_for(s, raised, 3000) && first_policy(ioq_stream_number(s), 960, 480),
+          "policy: the app's memory is for its device alone (another one opened first steps from 480)");
+    {
+        ne = ioq_events(0, ev, 512);
+        const uint32_t seq0 = ne > 0 ? ev[ne - 1].seq : 0;
+        ioq_test_default_output("fake-bt2");
+        ioq_sleep_ms(300);
+        ioq_stream_status_get(s, &st);
+        int steps = 0;
+        ne = ioq_events(seq0, ev, 512);
+        for (int i = 0; i < ne; i++)
+            if (ev[i].stream == ioq_stream_number(s) && ev[i].type == IOQ_EV_POLICY) steps++;
+        check(strcmp(st.device_id, "fake-bt2") == 0 && st.exclusive && st.period == 960 && steps == 0,
+              "policy: and the default moved to that device, it opens at the app's 960, no step");
+    }
+    ioq_stream_close(s);
+    ioq_test_default_output("fake-endpoint");
+    c.learned_device[0] = 0;
 
     /* a USB endpoint on the same grid: the buffer asked, glitches counted, no step */
     t.bus = IOQ_BUS_USB;

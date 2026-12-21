@@ -16,7 +16,7 @@ project(ioquay_examples C)
 
 option(IOQ_EXAMPLES_FIND_PACKAGE "ioquay installed (find_package) rather than its source (FetchContent)" OFF)
 if(IOQ_EXAMPLES_FIND_PACKAGE)
-  find_package(ioquay 4 CONFIG REQUIRED)
+  find_package(ioquay 5 CONFIG REQUIRED)
 else()
   include(FetchContent)
   # (pinned by commit, as an app pins it: the commit these examples were last written against)

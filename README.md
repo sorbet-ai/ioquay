@@ -9,7 +9,7 @@ One native audio and MIDI library for desktop apps, with a C ABI (Rust, C, C++ a
 - one period, exclusive and Bluetooth policy: exclusive on request, refused when another program
   holds the device or its system volume can't be read; a Bluetooth output's exclusive buffer starts
   at its default period, doubles on its glitches, and plays shared past twice that, what it learned
-  reported for the app to keep;
+  reported per device for the app to keep and give back;
 - an exclusive output's system volume applied as the mixer would, a fade on every (re)open, a post
   hook with the exact samples the device gets;
 - glitch accounting in one place: late wake-ups, slow callbacks, stalls, failures, the burst timing
@@ -48,7 +48,7 @@ system from `pkgconfig/<config>/ioquay.pc` (or `ioquay_testing.pc`) in the build
   `IOQ_OBJECTS`, `IOQ_TEST_BUILD` (the test build), `IOQ_CHECK` and `IOQ_INSTALL` are on in ioquay's
   own build and off in another's.
 - CMake, installed: `cmake --install build --prefix <dir>` puts `ioquay::static` (and
-  `ioquay::shared`), the headers and `lib/cmake/ioquay` there: `find_package(ioquay 4 CONFIG
+  `ioquay::shared`), the headers and `lib/cmake/ioquay` there: `find_package(ioquay 5 CONFIG
   REQUIRED)` with `CMAKE_PREFIX_PATH=<dir>`. `lib/pkgconfig/ioquay.pc` is for other builds; on
   Windows the Windows MIDI Services SDK's files are in `bin`, to go beside the app's executable.
 - `examples/` is such a project, written from outside with the public API only: `list_devices`,

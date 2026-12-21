@@ -9,7 +9,8 @@
  *   IOQ_POLICY_GLITCHES glitches within IOQ_POLICY_WINDOW_NS double it; past twice the default period
  *   (shared mode's own buffering: a period queued by the app and one in the mixer) shared mode plays
  *   as soon and through the mixer, so it plays shared, and says so. What it learned is reported per
- *   device for the app to keep, and passed back when a stream opens on it again (0: measure again).
+ *   device for the app to keep, and passed back, with the device's id, when a stream opens (0:
+ *   measure again).
  *   A stream keeps what it learned per device (the last IOQ_POLICY_DEVICES), so one on the default
  *   that moves away and back takes it up again.
  */
@@ -35,14 +36,16 @@ typedef struct ioq_policy {
     struct {
         char id[256];
         int learned;
-    } kept[IOQ_POLICY_DEVICES]; /* the Bluetooth devices left, what was learned on each */
+    } kept[IOQ_POLICY_DEVICES]; /* the Bluetooth devices left (and the app's), what was learned on each */
     int kept_n;
 } ioq_policy;
 
-/* A stream about to open on a device. The first device takes app_learned (what an earlier stream
- * learned on it: frames, -1 shared only, 0 nothing); the same device again keeps what was learned;
- * another one takes what this policy learned on it before, else nothing. */
-void ioq_policy_device(ioq_policy* p, const char* id, int bus, int app_learned);
+/* What an earlier stream learned on device id (frames, -1 shared only, 0 nothing; id "" none): a
+ * new policy's memory, as if it had learned it there itself. */
+void ioq_policy_learned(ioq_policy* p, const char* id, int learned);
+/* A stream about to open on a device: the same device again keeps what was learned; another one
+ * takes what was learned on it before (ioq_policy_learned, or by this policy), else nothing. */
+void ioq_policy_device(ioq_policy* p, const char* id, int bus);
 /* The exclusive buffer to open with (frames): asked (0: the device's smallest), its smallest and
  * default periods. */
 int ioq_policy_frames(ioq_policy* p, int asked, int dev_min, int dev_default);

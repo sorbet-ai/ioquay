@@ -38,7 +38,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a struct or a function below changes. */
-#define IOQ_API_VERSION 4
+#define IOQ_API_VERSION 5
 
 /* backends (ioq_init) */
 #define IOQ_BACKEND_SYSTEM 0 /* WASAPI, Core Audio, ALSA */
@@ -138,10 +138,12 @@ typedef struct ioq_stream_config {
     int32_t reopen_on_storm;  /* 1: more than 3 glitches within 1 s open the stream again (at most every 3 s) */
     int32_t keep_running;     /* 1: when the device fails or goes away, the callback keeps being called in
                                  real time without it (state IOQ_STREAM_FAILED) until the stream is closed */
-    int32_t learned;          /* the policy's memory for the device the stream opens first, from an earlier
-                                 stream (status.learned): frames, -1 shared only, 0 nothing; another
-                                 device it moves to (a stream on "") starts with what this stream
-                                 learned on it before, else nothing */
+    char learned_device[256]; /* the device learned is for: its id (status.device_id); "" none */
+    int32_t learned;          /* the policy's memory for learned_device, from an earlier stream
+                                 (status.learned): frames, -1 shared only, 0 nothing. Whichever device
+                                 the stream opens on (a stream on "" moves with the default), it starts
+                                 with what was learned on that device: this, or what the stream itself
+                                 learned there before, else nothing */
     int32_t whole_buffers;    /* 1: a callback per device buffer (miniaudio's noFixedSizedCallback), 0 fixed periods */
     int32_t null_device;      /* 1: a null device (no sound, real timing: an app without a device), whatever the backend */
     int32_t paused;           /* 1: opened, not started: ioq_stream_start starts it (the app sets up what the

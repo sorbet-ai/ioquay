@@ -70,7 +70,7 @@ static void play_time_hook(struct ma_device* d, uint32_t frames, uint64_t t);
 /* The structs' layout of IOQ_API_VERSION (and IOQ_MIDI_API_VERSION): a change here is a version
  * bump (ioq_sizeof gives a binding the same numbers) */
 _Static_assert(sizeof(ioq_device) == 560, "ioq_device: 560 bytes");
-_Static_assert(sizeof(ioq_stream_config) == 308, "ioq_stream_config: 308 bytes");
+_Static_assert(sizeof(ioq_stream_config) == 564, "ioq_stream_config: 564 bytes");
 _Static_assert(sizeof(ioq_block) == 56, "ioq_block: 56 bytes");
 _Static_assert(sizeof(ioq_stream_status) == 672, "ioq_stream_status: 672 bytes");
 _Static_assert(sizeof(ioq_event) == 40, "ioq_event: 40 bytes");
@@ -824,10 +824,9 @@ typedef struct {
     int32_t bus, dmin, ddef, excl_result, err;
 } opening;
 
-/* the policy for the device about to open: the app's memory (cfg.learned) is for the first device
- * the stream opens; one it opened before (a stream on "" whose default moved away and back) takes
- * what the policy learned on it, another one starts with nothing */
-static void policy_device(ioq_stream* s, const char* id, int bus) { ioq_policy_device(&s->pol, id, bus, s->cfg.learned); }
+/* the policy for the device about to open: what was learned on it (the app's memory, cfg.learned
+ * for cfg.learned_device, is in the policy from the stream's open), else nothing */
+static void policy_device(ioq_stream* s, const char* id, int bus) { ioq_policy_device(&s->pol, id, bus); }
 
 #ifdef IOQ_TESTING
 /* a fake endpoint: a null device with a fake endpoint's description and the policy ("": no
@@ -1135,6 +1134,8 @@ static void do_open(void* arg) {
     if (!s) return;
     s->cfg = *q->cfg;
     s->cfg.device[sizeof(s->cfg.device) - 1] = 0;
+    s->cfg.learned_device[sizeof(s->cfg.learned_device) - 1] = 0;
+    ioq_policy_learned(&s->pol, s->cfg.learned_device, s->cfg.learned);
     s->cb = *q->cb;
     s->number = ++G.next_number;
 #ifdef IOQ_TESTING
