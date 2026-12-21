@@ -183,11 +183,15 @@ static float evol_read(ioq_evol* e) {
     return ioq_p_endpoint_gain(db, scalar, mute != FALSE, hw_vol, hw_mute);
 }
 
-/* the gain into the stream's, unless it is closed (unreadable: silent rather than loud) */
+/* the gain into the stream's, unless it is closed (unreadable: silent rather than loud); read and
+ * stored under the lock, so a store is never older than the one before it (the open's catch-up
+ * against a notification, two notifications), and once closed nothing reads the endpoint */
 static void evol_store(ioq_evol* e) {
-    const float g = evol_read(e);
     AcquireSRWLockExclusive(&e->lock);
-    if (e->target) ioq_stf(e->target, g < 0 ? 0.0f : g);
+    if (e->target) {
+        const float g = evol_read(e);
+        ioq_stf(e->target, g < 0 ? 0.0f : g);
+    }
     ReleaseSRWLockExclusive(&e->lock);
 }
 

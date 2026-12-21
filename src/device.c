@@ -18,7 +18,7 @@
  * Real time (Windows): miniaudio's device threads run at THREAD_PRIORITY_TIME_CRITICAL (the
  * context's threadPriority) and register with MMCSS "Pro Audio" (wasapi.usage); the first callback
  * on each thread raises that task to AVRT_PRIORITY_CRITICAL. timeBeginPeriod(1) is held while a
- * stream has a device open (its own or a null one: miniaudio's null device sleeps 10 ms at a time,
+ * stream has a device running (its own or a null one: miniaudio's null device sleeps 10 ms at a time,
  * which the 1 ms timer keeps close to 10 ms); the process opts out of power throttling. Exclusive mode is event driven with one
  * device period per buffer (WASAPI double-buffers it). macOS: Core Audio's HAL IO thread is real
  * time already.
@@ -728,12 +728,13 @@ static void device_latency(ma_device* d, int capture, int32_t* period, int32_t* 
 
 /* ======================================================================== streams */
 
-/* timeBeginPeriod(1) while a stream has a device open, its own or a null one (see the top) */
+/* timeBeginPeriod(1) while a stream has a device running, its own or a null one (see the top); one
+ * opened paused holds nothing until it starts */
 static void timer_follow(void) {
     if (G.backend != IOQ_BACKEND_SYSTEM) return;
     int any = 0;
     for (int i = 0; i < IOQ_MAX_STREAMS; i++)
-        if (G.streams[i] && G.streams[i]->dev_open) any = 1;
+        if (G.streams[i] && G.streams[i]->dev_open && G.streams[i]->started) any = 1;
     ioq_st(&G.timer_1ms, (uint32_t)ioq_p_timer_1ms(any));
 }
 

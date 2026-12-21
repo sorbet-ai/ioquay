@@ -715,6 +715,48 @@ static void test_fake_session(void) {
     free(p);
 }
 
+#ifdef _WIN32
+/* the 1 ms timer (the system backend, a null device: no device is opened) follows a running device:
+ * a stream opened paused holds it from its start, not its open */
+static int timer_held(void) {
+    int32_t t = -1;
+    ioq_rt_info(NULL, &t, NULL);
+    return t;
+}
+static void silent_fn(void* user, float* data, const ioq_block* b) {
+    (void)user;
+    memset(data, 0, sizeof(float) * (size_t)b->frames * (size_t)b->channels);
+}
+static void test_timer_session(void) {
+    if (ioq_init(IOQ_BACKEND_SYSTEM) != IOQ_OK) {
+        check(0, "system: init (for the timer)");
+        return;
+    }
+    ioq_callbacks cb = {silent_fn, NULL, NULL, NULL};
+    ioq_stream_config c = out_config(256, 0);
+    c.null_device = 1;
+    c.paused = 1;
+    ioq_stream* s = ioq_stream_open(&c, &cb);
+    ioq_stream_status st;
+    int opened = 0;
+    for (int i = 0; i < 100 && !opened; i++) {
+        ioq_sleep_ms(10);
+        ioq_stream_status_get(s, &st);
+        opened = st.state == IOQ_STREAM_OPENED;
+    }
+    const int paused = timer_held();
+    ioq_stream_start(s);
+    int ran = 0;
+    for (int i = 0; i < 100 && !ran; i++) {
+        ioq_sleep_ms(10);
+        ran = timer_held() == 1;
+    }
+    ioq_stream_close(s);
+    check(opened && paused == 0 && ran && timer_held() == 0, "timer: a paused stream holds no 1 ms timer, a started one does, a closed one lets it go");
+    ioq_shutdown();
+}
+#endif
+
 IOQ_API int32_t ioq_selftest(char* report, int32_t report_size) {
     g_rep = report;
     g_cap = report_size;
@@ -736,6 +778,9 @@ IOQ_API int32_t ioq_selftest(char* report, int32_t report_size) {
     test_uninitialised();
     test_null_session();
     test_fake_session();
+#ifdef _WIN32
+    test_timer_session();
+#endif
     say("%d failure%s", g_fail, g_fail == 1 ? "" : "s");
     return g_fail;
 }
