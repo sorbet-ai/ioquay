@@ -73,7 +73,9 @@ way: this repository is their source, the others copy them at a pinned commit (`
 
 Linux needs `libasound2-dev` (audio loads ALSA at run time; MIDI links the sequencer). Windows
 fetches Microsoft's Windows MIDI Services SDK package (pinned by its hash) at configure time for
-MIDI 2.0; its DLL and .pri (`IOQ_MIDI2_FILES`) go next to the app's exe.
+MIDI 2.0, and makes its C++/WinRT headers with the Windows SDK's cppwinrt.exe; its DLL and .pri, of
+the architecture built for (x64, ARM64; `IOQ_MIDI2_FILES`), go next to the app's exe. Without either
+the configure stops; `-DIOQ_MIDI2=OFF` builds without MIDI 2.0.
 
 ## Tests never open a real device
 

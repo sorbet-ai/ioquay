@@ -52,9 +52,30 @@ set(_ioq_test_src src/selftest.c src/selftest_midi.c)
 
 # Windows: MIDI 2.0 through Windows MIDI Services' SDK (Microsoft's Windows.Devices.Midi2 NuGet
 # package, MIT, fetched pinned by its hash): C++/WinRT headers made from its winmd with the Windows
-# SDK's cppwinrt.exe; its DLL and .pri go next to the app's exe (IOQ_MIDI2_FILES).
+# SDK's cppwinrt.exe; its DLL and .pri, of the architecture built for, go next to the app's exe
+# (IOQ_MIDI2_FILES). IOQ_MIDI2=OFF builds without it; with it on, what it needs is required.
+option(IOQ_MIDI2 "Windows: MIDI 2.0 through Windows MIDI Services" ON)
 set(IOQ_MIDI2_FILES "" CACHE INTERNAL "")
-if(WIN32)
+if(WIN32 AND IOQ_MIDI2)
+  # the architecture built for (the compiler's target), and this machine's (cppwinrt.exe runs here)
+  set(_target_arch "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
+  if(NOT _target_arch)
+    set(_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+  foreach(_v _target_arch CMAKE_HOST_SYSTEM_PROCESSOR)
+    string(TOLOWER "${${_v}}" _a)
+    if(_a MATCHES "^(x64|amd64|x86_64)$")
+      set(_a x64)
+    elseif(_a MATCHES "^(arm64|aarch64)$")
+      set(_a arm64)
+    else()
+      message(FATAL_ERROR "ioquay: Windows MIDI Services has no build for ${_a} (${_v}): configure with -DIOQ_MIDI2=OFF")
+    endif()
+    set(${_v}_ioq ${_a})
+  endforeach()
+  set(_arch ${_target_arch_ioq})
+  set(_host ${CMAKE_HOST_SYSTEM_PROCESSOR_ioq})
+
   set(_midi2_ver 0.99.92-preview.11)
   set(_midi2_pkg "${CMAKE_CURRENT_BINARY_DIR}/midi2/Windows.Devices.Midi2.${_midi2_ver}.nupkg")
   set(_midi2_dir "${CMAKE_CURRENT_BINARY_DIR}/midi2/pkg")
@@ -62,9 +83,11 @@ if(WIN32)
     file(DOWNLOAD "https://github.com/microsoft/MIDI/releases/download/inbox-preview-11/Windows.Devices.Midi2.${_midi2_ver}.nupkg" "${_midi2_pkg}"
       EXPECTED_HASH SHA256=13afc6e6da2adac309ab8c174352f46f1c0ebe2d79e65475bd6274defb73df74 STATUS _st)
     list(GET _st 0 _code)
-    if(_code EQUAL 0)
-      file(ARCHIVE_EXTRACT INPUT "${_midi2_pkg}" DESTINATION "${_midi2_dir}")
+    if(NOT _code EQUAL 0)
+      list(GET _st 1 _why)
+      message(FATAL_ERROR "ioquay: the Windows MIDI Services SDK package did not download (${_why}): configure with -DIOQ_MIDI2=OFF to build without MIDI 2.0")
     endif()
+    file(ARCHIVE_EXTRACT INPUT "${_midi2_pkg}" DESTINATION "${_midi2_dir}")
   endif()
   get_filename_component(_kits "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots;KitsRoot10]" ABSOLUTE)
   # the Windows SDK in use: Visual Studio's generator says; else the newest with cppwinrt
@@ -74,33 +97,34 @@ if(WIN32)
     list(SORT _bins COMPARE NATURAL ORDER DESCENDING)
     set(_sdk "")
     foreach(_b IN LISTS _bins)
-      if(NOT _sdk AND EXISTS "${_b}/x64/cppwinrt.exe")
+      if(NOT _sdk AND EXISTS "${_b}/${_host}/cppwinrt.exe")
         get_filename_component(_sdk "${_b}" NAME)
       endif()
     endforeach()
   endif()
-  find_program(IOQ_CPPWINRT cppwinrt HINTS "${_kits}/bin/${_sdk}/x64" "${_kits}/bin/10.0.26100.0/x64" "${_kits}/bin/10.0.22621.0/x64" NO_DEFAULT_PATH)
-  if(IOQ_CPPWINRT AND EXISTS "${_midi2_dir}/ref/native/Windows.Devices.Midi2.winmd")
-    set(IOQ_MIDI2_GEN "${CMAKE_CURRENT_BINARY_DIR}/midi2_winrt")
-    add_custom_command(
-      OUTPUT "${IOQ_MIDI2_GEN}/winrt/Windows.Devices.Midi2.h"
-      COMMAND "${IOQ_CPPWINRT}" -in "${_midi2_dir}/ref/native/Windows.Devices.Midi2.winmd" -ref "${_sdk}" -out "${IOQ_MIDI2_GEN}"
-      DEPENDS "${_midi2_dir}/ref/native/Windows.Devices.Midi2.winmd"
-      COMMENT "C++/WinRT headers of Windows.Devices.Midi2")
-    list(APPEND _ioq_src src/midi_wms.cpp "${IOQ_MIDI2_GEN}/winrt/Windows.Devices.Midi2.h")
-    if(MSVC)
-      set_source_files_properties(src/midi_wms.cpp PROPERTIES COMPILE_OPTIONS "/std:c++20;/EHsc;/bigobj")
-    else()
-      set_source_files_properties(src/midi_wms.cpp PROPERTIES COMPILE_OPTIONS "-std=c++20;-fexceptions")
-    endif()
-    set(IOQ_MIDI2_DIR "${_midi2_dir}/runtimes/win-x64/native")
-    set(IOQ_MIDI2_FILES "${IOQ_MIDI2_DIR}/Windows.Devices.Midi2.dll" "${IOQ_MIDI2_DIR}/Windows.Devices.Midi2.pri"
-      CACHE INTERNAL "the Windows MIDI Services SDK's files that go next to the exe")
-    message(STATUS "ioquay: MIDI 2.0 through Windows MIDI Services (${IOQ_CPPWINRT}, SDK ${_sdk})")
-  else()
-    set(IOQ_NO_WMS 1)
-    message(WARNING "ioquay: no cppwinrt.exe or no Windows MIDI Services SDK: built without MIDI 2.0")
+  find_program(IOQ_CPPWINRT cppwinrt HINTS "${_kits}/bin/${_sdk}/${_host}" NO_DEFAULT_PATH)
+  if(NOT IOQ_CPPWINRT)
+    message(FATAL_ERROR "ioquay: no cppwinrt.exe in the Windows SDK (${_kits}/bin/${_sdk}/${_host}): install the Windows SDK, or configure with -DIOQ_MIDI2=OFF")
   endif()
+  set(IOQ_MIDI2_GEN "${CMAKE_CURRENT_BINARY_DIR}/midi2_winrt")
+  add_custom_command(
+    OUTPUT "${IOQ_MIDI2_GEN}/winrt/Windows.Devices.Midi2.h"
+    COMMAND "${IOQ_CPPWINRT}" -in "${_midi2_dir}/ref/native/Windows.Devices.Midi2.winmd" -ref "${_sdk}" -out "${IOQ_MIDI2_GEN}"
+    DEPENDS "${_midi2_dir}/ref/native/Windows.Devices.Midi2.winmd"
+    COMMENT "C++/WinRT headers of Windows.Devices.Midi2")
+  list(APPEND _ioq_src src/midi_wms.cpp "${IOQ_MIDI2_GEN}/winrt/Windows.Devices.Midi2.h")
+  if(MSVC)
+    set_source_files_properties(src/midi_wms.cpp PROPERTIES COMPILE_OPTIONS "/std:c++20;/EHsc;/bigobj")
+  else()
+    set_source_files_properties(src/midi_wms.cpp PROPERTIES COMPILE_OPTIONS "-std=c++20;-fexceptions")
+  endif()
+  set(IOQ_MIDI2_DIR "${_midi2_dir}/runtimes/win-${_arch}/native")
+  set(IOQ_MIDI2_FILES "${IOQ_MIDI2_DIR}/Windows.Devices.Midi2.dll" "${IOQ_MIDI2_DIR}/Windows.Devices.Midi2.pri"
+    CACHE INTERNAL "the Windows MIDI Services SDK's files that go next to the exe")
+  message(STATUS "ioquay: MIDI 2.0 through Windows MIDI Services (${IOQ_CPPWINRT}, SDK ${_sdk}, ${_arch})")
+elseif(WIN32)
+  set(IOQ_NO_WMS 1)
+  message(STATUS "ioquay: built without MIDI 2.0 (IOQ_MIDI2=OFF)")
 endif()
 
 # what ioquay needs from the system, linked by every target and written into ioquay.pc: library
