@@ -33,8 +33,8 @@
 #              no short one of its own run; ci/local.sh calls ci_job in that order, and each call
 #              takes its job's ticket before it returns). `git config --global ci.lanes.<resource>
 #              <n>` changes a number. The queue's folder is <ci.work>/../ci-queue (`git config
-#              ci.queue`): <resource>/t.<run's start>.<its pid>.<place in the list> a job's ticket,
-#              <resource>/lane.<i> a lane held.
+#              ci.queue`): <resource>/ticket.<run's start>.<its pid>.<place in the list> a job's
+#              ticket, <resource>/lane.<i> a lane held.
 #   the locks  a lease, a ticket, a lane: a folder made by mkdir (atomic) holding "<host> <pid>
 #              <run> <repo> <job>", <pid> the process that took it (it lives as long as the job; a
 #              ticket's: the run's). One whose process is gone is taken over, and first the job's
@@ -300,21 +300,21 @@ ci_rank() {
 ci_ticket() {
   local d="${run%%-*}"
   mkdir -p "$queue/$2"
-  ticket="$queue/$2/t.${d//[TZ]/}.$(printf %010d "${run##*-}").$(printf %03d "$(ci_rank "$1")")"
+  ticket="$queue/$2/ticket.${d//[TZ]/}.$(printf %010d "${run##*-}").$(printf %03d "$(ci_rank "$1")")"
   ci_take "$ticket" "$1" || { echo "ci/local.sh: $ticket is taken: two jobs $1 in one run" >&2; exit 2; }
 }
 
 # ci_lane <job> <resource>: a lane of <resource> for the job (its ticket: $ticket), after the tickets
 # before its own; sets lane (its folder), and cpus for docker
 ci_lane() {
-  local j="$1" q="$queue/$2" lanes key="${ticket##*/t.}" t ahead said="" t0 i
+  local j="$1" q="$queue/$2" lanes key="${ticket##*/ticket.}" t ahead said="" t0 i
   lanes="$(ci_lanes "$2")"
   t0=$(date +%s)
   while :; do
     ahead=0
-    for t in "$q"/t.*; do
+    for t in "$q"/ticket.*; do
       case "$t" in *.reap) continue ;; esac
-      if [ -d "$t" ] && [[ "${t##*/t.}" < "$key" ]] && ! ci_stale "$t"; then ahead=$((ahead + 1)); fi
+      if [ -d "$t" ] && [[ "${t##*/ticket.}" < "$key" ]] && ! ci_stale "$t"; then ahead=$((ahead + 1)); fi
     done
     [ "$ahead" -ge "$lanes" ] || break
     if [ "$ahead" != "$said" ]; then
