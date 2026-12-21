@@ -36,3 +36,18 @@ jobs:
         run: ci/linux-setup.sh
       - name: configure, build, self-test (ci/build.sh)
         run: ci/build.sh
+  # the local runs' library (ci/local_lib.sh, shared with the other repositories), with two runs at once
+  lib:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-26, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: ci/local_lib_test.sh
+        run: ci/local_lib_test.sh

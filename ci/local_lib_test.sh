@@ -5,13 +5,13 @@
 # Windows), its own ci.work and queue. Checks:
 #   order      two runs, one lane: run by run as they started, in a run the longest job first
 #   stop       two runs started from one shell, TERM to the first: its jobs and its containers
-#              end, its slots' leases stay (cut short: emptied by the next to take them); the
+#              end, its slots' leases stay (cut short: taken over by the next); the
 #              second's jobs run on and pass (it shares the first's process group); the two never
 #              held one slot
 #   killed     a run killed outright (KILL to its processes, as TerminateProcess) with its
 #              container left: the next run takes over its lane and its slot, ends that container
-#              first and empties the slot (its caches may be half-written); a slot otherwise keeps
-#              its caches
+#              first and keeps the slot's caches (the build tools redo a cut step); a slot always
+#              keeps its caches
 #   submodule  a slot synced to a commit whose history pins a submodule commit its URL lacks
 #              ("not our ref") passes, its submodule at the commit's own
 # Usage: ci/local_lib_test.sh
@@ -147,12 +147,14 @@ leases() { # <job...>: their first slots' leases are held
   local j
   for j; do [ -d "$t/work/repo/$j.lock" ] || return 1; done
 }
+has_cache() { case ",$(awk '$1 == "start" {print $6}' "$t/logs/$1")" in *",$2,"*) ;; *) return 1 ;; esac; } # <tag> <tag2>: tag's first job saw tag2's cache
 order_of() { awk '$1 == "start" {print $2}' "$t/logs/$1" | tr '\n' ' '; } # <tag>
 
 echo "== order"
+o1_tickets() { set -- "$t"/queue/docker/ticket.*; [ -e "$1" ] && [ $# -ge 3 ]; } # o1 took its three tickets
 lanes 1
 start o1
-sleep 2
+until_ 30 o1_tickets || echo "(o1 took no tickets)"
 start o2
 wait || true
 check "a run: its longest job first (long mid short): $(order_of o1)" [ "$(order_of o1)" = "long mid short " ]
@@ -177,7 +179,7 @@ rc2=0
 wait "$s2" || rc2=$?
 check "the stopped run ends 143 (it did $rc1)" [ "$rc1" = 143 ]
 check "the other run passes (exit $rc2)" [ "$rc2" = 0 ]
-check "the stopped run's leases left to its dead jobs (for the next to empty the slots)" leases long mid short
+check "the stopped run's leases left to its dead jobs (for the next to take over)" leases long mid short
 check "the stopped run's three containers removed" [ "$(grep -c " .*-$s1/" "$t/docker/removed" 2> /dev/null)" = 3 ]
 check "none of the other run's removed" [ "$(grep -c " .*-$s2/" "$t/docker/removed" 2> /dev/null)" = 0 ]
 check "no container left" no_containers
@@ -193,16 +195,16 @@ until_ 60 started k1 1 || echo "(k1 did not start)"
 for f in "$t"/queue/docker/lane.* "$t"/work/repo/long.lock; do kill -KILL "$(cut -d' ' -f2 < "$f/owner")" 2> /dev/null || true; done
 kill -KILL "$k1" 2> /dev/null || true
 wait "$k1" 2> /dev/null || true
-check "the stopped run's slot emptied before it was used again ($(awk '$1 == "start" {print $6}' "$t/logs/k1"))" \
-  [ -z "$(awk '$1 == "start" {print $6}' "$t/logs/k1")" ]
+check "the stopped run's slot taken over with its caches ($(awk '$1 == "start" {print $6}' "$t/logs/k1"))" \
+  has_cache k1 s1
 check "its container left running" containers
 start k2 long
 k2=$!
 rc=0
 wait "$k2" || rc=$?
 check "the next run passes (exit $rc)" [ "$rc" = 0 ]
-check "the killed run's slot emptied before it was used ($(awk '$1 == "start" {print $6}' "$t/logs/k2"))" \
-  [ -z "$(awk '$1 == "start" {print $6}' "$t/logs/k2")" ]
+check "the killed run's slot taken over with its caches ($(awk '$1 == "start" {print $6}' "$t/logs/k2"))" \
+  has_cache k2 k1
 check "the killed run's container removed" [ "$(grep -c " .*-$k1/long" "$t/docker/removed" 2> /dev/null)" -ge 1 ]
 check "the next run took its slot over: $(awk '$1 == "start" {print $4}' "$t/logs/k2")" \
   [ "$(awk '$1 == "start" {print $4}' "$t/logs/k2")" = "$t/work/repo/long" ]

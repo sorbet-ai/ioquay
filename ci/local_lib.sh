@@ -14,8 +14,9 @@
 #              .ccache: the paths in $keep), so builds are incremental. The slot of job <job> is
 #              <ci.work>/<repo>/<job>, or <job>.2, <job>.3, ... when another run holds that one.
 #              A run holds a slot from its lease (<slot>.lock, made atomically) to the job's end;
-#              a job cut short (stopped, killed) leaves it, and the next job to take it over
-#              empties the slot (its caches may hold the half-written files of a cut build).
+#              a job cut short (stopped, killed) leaves it, and the next job to take it over keeps
+#              its caches: the build tools (Ninja, MSBuild, cargo) take an output as built only
+#              once its step completed, so a cut step runs again (--fresh empties the slots).
 #   the Mac    (ci.mac, an ssh host, when this is not a Mac) the same in ~/ci-work/<repo>/; the
 #              commit goes there with git push to ~/ci-work/<repo>.git, on a ref of the run's own
 #              (refs/ci/<id>/<job>, deleted after), never as a copy of files; one push at a time
@@ -114,6 +115,7 @@ ci_init() {
     echo "ci/local.sh: uncommitted changes are not in this run (it tests ${commit:0:12})" >&2
   fi
   case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) os=windows ;; Darwin) os=macos ;; *) os=linux ;; esac
+  host="$(hostname)" # (the locks' owner)
   # Windows' OpenSSH (its agent holds the keys), not Git Bash's
   if [ "$os" = windows ]; then ssh_cmd=/c/Windows/System32/OpenSSH/ssh.exe; else ssh_cmd=ssh; fi
   export JOBS=4
@@ -188,7 +190,7 @@ ci_end_containers() {
 }
 
 # ci_take <lock> [<job>]: the lock for this run's job (its process: this one), or a failure while
-# another holds it; a stale one (ci_stale) is taken over (then taken_over=1).
+# another holds it; a stale one (ci_stale) is taken over.
 # (ci_take, ci_stale, ci_end_containers, ci_lease and ci_sync are the Mac's too, sent there as they
 # are: bash 3.2.)
 ci_take() {
@@ -196,28 +198,22 @@ ci_take() {
   # (this process: bash 3.2 has no BASHPID, and $$ is the script's; a sh exec'd from a command
   # substitution has this process for its parent)
   # shellcheck disable=SC2016 # (sh's)
-  me="$(hostname) ${BASHPID:-$(exec sh -c 'echo "$PPID"')} $run $name ${2:--}"
-  taken_over=0
-  if mkdir "$1" 2> /dev/null; then
-    :
-  elif ci_stale "$1" && mkdir "$1" 2> /dev/null; then
-    taken_over=1
-  else
-    return 1
-  fi
+  me="$host ${BASHPID:-$(exec sh -c 'echo "$PPID"')} $run $name ${2:--}"
+  mkdir "$1" 2> /dev/null || { ci_stale "$1" && mkdir "$1" 2> /dev/null; } || return 1
   echo "$me" > "$1/owner"
 }
 
 # ci_stale <lock>: its holder is gone (no process of its pid on this host), or it has had no owner
 # for over a minute (its maker was killed); then the job's containers end and it is removed, as it
 # was seen and by one process at a time (<lock>.reap), so that two never take it over at once.
-# Another host's is never stale.
+# Another host's is never stale. (Polled for every ticket ahead in the queue: a live holder costs
+# no process, builtins only.)
 ci_stale() {
-  local o h pid r jb
-  o="$(cat "$1/owner" 2> /dev/null)" || o=""
+  local o="" h pid r jb
+  read -r o 2> /dev/null < "$1/owner" || o=""
   if [ -n "$o" ]; then
     read -r h pid r _ jb <<< "$o"
-    if [ "$h" != "$(hostname)" ] || kill -0 "$pid" 2> /dev/null; then return 1; fi
+    if [ "$h" != "$host" ] || kill -0 "$pid" 2> /dev/null; then return 1; fi
   elif [ -z "$(find "$1" -maxdepth 0 -mmin +1 2> /dev/null)" ]; then
     return 1
   fi
@@ -232,8 +228,8 @@ ci_stale() {
 }
 
 # ci_lease <dir>: the first slot of <dir> (<dir>, <dir>.2, ...) no other run holds, leased to this
-# job (<dir>'s name; its lock: <slot>.lock): $slot. A slot taken over from a job that was killed is
-# emptied: its build caches may hold the half-written files of a build cut short
+# job (<dir>'s name; its lock: <slot>.lock): $slot. A slot taken over from a job that was killed
+# keeps its caches (see the top)
 ci_lease() {
   local n=1 s
   mkdir -p "$(dirname "$1")"
@@ -242,10 +238,6 @@ ci_lease() {
     [ "$n" = 1 ] || s="$1.$n"
     if ci_take "$s.lock" "${1##*/}"; then
       slot="$s"
-      if [ "$taken_over" = 1 ] && [ -e "$slot" ]; then
-        echo "ci: $slot: the slot of a job that was killed: emptied (its build may have been cut short)"
-        rm -rf "$slot"
-      fi
       return 0
     fi
     n=$((n + 1))
@@ -361,7 +353,7 @@ ci_sync() {
 
 # ci_here <job> <command...>: the command in the job's slot here. The lease ends when the job does
 # (passed or failed); a job cut short (TERM, INT, KILL) leaves it, to its dead process: the next job
-# to take the slot over empties it
+# takes the slot over
 ci_here() {
   local j="$1"
   shift
@@ -416,8 +408,9 @@ MAC
     declare -p name commit run fresh keep j ref
     declare -f ci_take ci_stale ci_end_containers ci_lease ci_sync
     cat << 'MAC'
+host="$(hostname)"
 ci_lease "$HOME/ci-work/$name/$j"
-# (as ci_here's: a job cut short leaves its lease, for the next to empty the slot; cut short too: a
+# (as ci_here's: a job cut short leaves its lease, for the next to take over; cut short too: a
 # job whose session went, which may have ended on a write to it, SIGPIPE)
 trap 'if ps -p "$PPID" > /dev/null 2>&1; then rm -rf "$slot.lock"; fi; git --git-dir="$HOME/ci-work/$name.git" update-ref -d "$ref"' EXIT
 trap 'trap - EXIT; git --git-dir="$HOME/ci-work/$name.git" update-ref -d "$ref"; exit 143' TERM
@@ -439,7 +432,9 @@ ci_job() {
   case "$where:$os" in linux:*) res=docker ;; windows:windows) res=windows ;; mac:*) res=mac ;; esac
   case " ${light:-} " in *" $j "*) res="" ;; esac
   [ -z "$res" ] || ci_ticket "$j" "$res"
-  ci_job_run "$j" "$where" "$res" "$@" &
+  # (stdin: nothing. With job control on, a background job keeps the terminal's, and an ssh of it
+  # reading a terminal from a background process group would stop on SIGTTIN)
+  ci_job_run "$j" "$where" "$res" "$@" < /dev/null &
 }
 
 # ci_job_run <job> <where> <resource or ""> <command...>: (ci_job's background) the job: its lane,
