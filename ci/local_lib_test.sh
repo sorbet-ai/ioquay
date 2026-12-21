@@ -14,6 +14,7 @@
 #              keeps its caches
 #   submodule  a slot synced to a commit whose history pins a submodule commit its URL lacks
 #              ("not our ref") passes, its submodule at the commit's own
+#   tags       deleting a tag in the source changes git describe in a reused slot as in a new one
 # Usage: ci/local_lib_test.sh
 . "$(dirname "$0")/lib.sh"
 need git
@@ -122,6 +123,22 @@ chmod +x "$r/ci/local.sh"
 git -C "$r" submodule --quiet add "$t/sub" sub
 git -C "$r" add -A
 git -C "$r" commit --quiet -m a
+
+(
+  # shellcheck source=ci/local_lib.sh
+  . "$lib"
+  # shellcheck disable=SC2034 # used by ci_sync
+  keep=""
+  commit="$(git -C "$r" rev-parse HEAD)"
+  git -C "$r" tag v2-temporary
+  ci_sync "$t/reused" "$r" "$commit"
+  test "$(git -C "$t/reused" describe --tags --always)" = v2-temporary
+  git -C "$r" tag -d v2-temporary > /dev/null
+  ci_sync "$t/reused" "$r" "$commit"
+  ci_sync "$t/new" "$r" "$commit"
+  test "$(git -C "$t/reused" describe --tags --always)" = "$(git -C "$t/new" describe --tags --always)"
+)
+echo 'ok    tags: a deleted version is gone from the reused slot'
 
 # local.sh <tag> [args...]: a run in the background, its output in logs/<tag>.out; pid: $!
 start() {

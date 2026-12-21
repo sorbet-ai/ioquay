@@ -152,7 +152,8 @@ IOQ_API uint32_t ioq_midi_sink_lost(void);
 IOQ_API int32_t ioq_midi_current(int32_t* slot, int64_t* t_us);
 
 /* Feeds raw MIDI bytes (any mix: running status, real-time, SysEx) through the same parser, sinks,
- * counters and monitor as the device with that id. An id that is no system input makes (or
+ * counters and monitor as the device with that id. Both inject functions require an id of 1 to 255 bytes.
+ * An id that is no system input makes (or
  * reuses) a virtual device of that id: listed with is_virtual 1, always open, needing no system
  * port and no ioq_midi_init (tests, a fake controller). Returns the channel messages produced, or
  * IOQ_ERR_BAD_ARG / IOQ_ERR_MIDI_FULL. Bytes to a closed system input are dropped (0). */
@@ -166,7 +167,8 @@ IOQ_API int32_t ioq_midi_inject_ump(const char* id, const uint32_t* words, int32
 IOQ_API int32_t ioq_midi2_status(char* out, int32_t max);
 
 /* Takes up to max monitor events, oldest first; returns how many. The ring keeps IOQ_MIDI_RING;
- * when it is full newer events are dropped (counted in ioq_midi_events_lost) until it is read. */
+ * when it is full newer events are dropped. Reassigning a slot discards queued events of its old
+ * owner. Both kinds of drops are counted in ioq_midi_events_lost. */
 IOQ_API int32_t ioq_midi_events(ioq_midi_event* out, int32_t max);
 IOQ_API uint32_t ioq_midi_events_lost(void);
 

@@ -454,6 +454,23 @@ static void swapped_injector(void* arg) {
     ioq_midi_inject("selftest-swapped", m, 3);
 }
 
+static void test_delivery_order(void) {
+    uint8_t buf[64];
+    while (sink_take(buf, sizeof(buf)) > 0) {}
+    ioq_midi_set_sinks(refusing_sink, NULL, NULL);
+    ioq_st((volatile uint32_t*)&g_refuse, 6);
+    ioq_st(&g_refused, 0);
+    ioq_thread th = ioq_p_thread_start(refused_injector, NULL);
+    for (int i = 0; i < 200 && !ioq_ld(&g_refused); ++i) ioq_sleep_ms(1);
+    const uint8_t off[] = {0x80, 60, 0};
+    ioq_midi_inject("selftest-closed", off, 3);
+    ioq_p_thread_join(th);
+    check(th && sink_take(buf, sizeof(buf)) == 8 && buf[1] == 0x90 && buf[5] == 0x80,
+          "midi: a concurrent release waits behind a retried note on");
+    ioq_midi_set_sinks(NULL, NULL, NULL);
+    ioq_midi_close("selftest-closed");
+}
+
 static void test_close_while_refused(void) {
     uint8_t got[256];
     while (sink_take(got, sizeof(got)) > 0) {}
@@ -542,6 +559,13 @@ static void test_same_names(void) {
     ioq_test_midi_system(two, 2);
     ioq_midi_refresh();
     const int opened = ioq_midi_open("X") == IOQ_OK && ioq_midi_open("X#2") == IOQ_OK;
+    ioq_test_midi_port three[3] = {port("X", "X", "dev-c"), port("X#2", "X", "dev-a"), port("X#3", "X", "dev-b")};
+    ioq_test_midi_system(three, 3);
+    ioq_midi_refresh();
+    ioq_midi_device retained;
+    check(ioq_midi_count() == 3 && listed("X#3", &retained) && !retained.open && listed("X", &retained) && retained.open &&
+              listed("X#2", &retained) && retained.open,
+          "midi: inserting a same-named input before two open ports preserves both bindings");
     ioq_test_midi_port b_only[1] = {port("X", "X", "dev-b")};
     ioq_test_midi_system(b_only, 1);
     ioq_midi_refresh();
@@ -568,6 +592,42 @@ static void test_same_names(void) {
     ioq_test_midi_system(NULL, -1);
     ioq_midi_close("X");
     ioq_midi_close("X#2");
+    ioq_midi_refresh();
+}
+
+static void test_slot_reuse(void) {
+    char id[257];
+    memset(id, 'x', 256);
+    id[256] = 0;
+    const uint8_t on[] = {0x90, 60, 80};
+    check(ioq_midi_inject(id, on, 3) == IOQ_ERR_BAD_ARG && ioq_midi_inject_ump(id, NULL, 0) == IOQ_ERR_BAD_ARG,
+          "midi: reject ids exceeding the stored length");
+    id[255] = 0;
+    ioq_midi_event ev[64];
+    while (ioq_midi_events(ev, 64)) {}
+    check(ioq_midi_inject(id, on, 3) == 1 && ioq_midi_close(id) == IOQ_OK, "midi: maximum id round trips");
+    const uint32_t lost = ioq_midi_events_lost();
+    ioq_midi_inject("selftest-reuse", on, 3);
+    check(ioq_midi_events(ev, 64) == 1 && ioq_midi_events_lost() == lost + 1, "midi: a recycled slot cannot misattribute a queued event");
+    ioq_midi_close("selftest-reuse");
+
+    static ioq_test_midi_port ports[IOQ_MIDI_MAX];
+    for (int i = 0; i < IOQ_MIDI_MAX; ++i) {
+        snprintf(id, sizeof(id), "test%d", i);
+        ports[i] = port(id, id, id);
+    }
+    ioq_test_midi_system(ports, IOQ_MIDI_MAX);
+    ioq_midi_refresh();
+    ioq_test_midi_system(ports, IOQ_MIDI_MAX - 1);
+    ioq_midi_refresh();
+    ports[IOQ_MIDI_MAX - 2] = port("X", "X", "X");
+    ports[IOQ_MIDI_MAX - 1] = port("Y", "Y", "Y");
+    ioq_test_midi_system(ports, IOQ_MIDI_MAX);
+    ioq_midi_refresh();
+    ioq_midi_device x, y;
+    check(ioq_midi_count() == IOQ_MIDI_MAX && listed("X", &x) && listed("Y", &y) && x.slot != y.slot,
+          "midi: distinct new ports at capacity have distinct slots on first refresh");
+    ioq_test_midi_system(NULL, -1);
     ioq_midi_refresh();
 }
 
@@ -648,8 +708,10 @@ void ioq_selftest_midi(void (*say_fn)(const char* fmt, ...), void (*check_fn)(in
     } else {
         test_inject();
         test_refusing_sink();
+        test_delivery_order();
         test_close_while_refused();
         test_swap_while_refused();
+        test_slot_reuse();
         test_same_names();
         test_name_ids();
         test_stale_slot();

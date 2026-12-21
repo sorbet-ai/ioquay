@@ -339,7 +339,8 @@ ci_sync() {
   set -- "$2" "$3"
   [ -d "$c/.git" ] || git clone --quiet --no-checkout "$1" "$c"
   git -C "$c" config core.autocrlf false
-  git -C "$c" fetch --quiet --force --tags --recurse-submodules=no "$1" "$2"
+  # Mirror tags in this dedicated slot. --tags alone keeps deleted tags in git describe.
+  git -C "$c" fetch --quiet --force --prune --recurse-submodules=no "$1" "$2" '+refs/tags/*:refs/tags/*'
   git -C "$c" checkout --quiet --force --detach "$commit"
   git -C "$c" submodule --quiet sync --recursive
   # (the fetches that the update makes in the submodules, and theirs: none goes into its own
@@ -379,14 +380,14 @@ ci_mac() {
     return
   fi
   mac="$(git config --get ci.mac)" || { echo "no Mac: set one with git config ci.mac <ssh host>" >&2; return 77; }
-  # the commit and the tags to the Mac's repository, one push at a time (two that make the same
-  # tags at once fail)
+  # Mirror tags in the Mac's dedicated CI repository too, one push at a time (two that make
+  # the same tags at once fail). Only the tags have a wildcard refspec.
   local lock="$work/$name/push-mac.lock" rc=0
   mkdir -p "$work/$name"
   until ci_take "$lock"; do sleep 1; done
   {
     "$ssh_cmd" -o BatchMode=yes "$mac" "mkdir -p ci-work && { [ -d ci-work/$name.git ] || git init --quiet --bare ci-work/$name.git; }" &&
-      GIT_SSH_COMMAND="$ssh_cmd" git push --quiet --force "$mac:ci-work/$name.git" "$commit:$ref" '+refs/tags/*:refs/tags/*'
+      GIT_SSH_COMMAND="$ssh_cmd" git push --quiet --force --prune "$mac:ci-work/$name.git" "$commit:$ref" '+refs/tags/*:refs/tags/*'
   } || rc=$?
   rm -rf "$lock"
   [ "$rc" = 0 ] || return "$rc"

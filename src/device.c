@@ -972,8 +972,6 @@ static void begin_session(ioq_stream* s) {
     ioq_st(&s->rt, 0);
     ioq_st(&s->lost_evt, 0);
     ioq_st(&s->want_reopen, 0); /* (a reopen asked of the device before is done: this is a new one) */
-    ioq_st(&s->learned_pub, (uint32_t)s->pol.learned);
-    ioq_st(&s->tried_pub, (uint32_t)s->pol.tried);
     if (!s->evol) { /* (an exclusive output's: its endpoint keeps it) */
         float v = 1.0f;
 #ifdef IOQ_TESTING
@@ -998,6 +996,8 @@ static void opened(ioq_stream* s, const opening* o) {
 #endif
     begin_session(s);
     ioq_p_lock(&g_lock);
+    ioq_st(&s->learned_pub, (uint32_t)s->pol.learned);
+    ioq_st(&s->tried_pub, (uint32_t)s->pol.tried);
     ioq_stream_status* st = &s->st;
     st->state = IOQ_STREAM_OPENED; /* (RUNNING once started) */
     st->error = IOQ_OK;
@@ -1101,6 +1101,8 @@ static void open_null(ioq_stream* s) {
     s->period = period;
     begin_session(s);
     ioq_p_lock(&g_lock);
+    ioq_st(&s->learned_pub, (uint32_t)s->pol.learned);
+    ioq_st(&s->tried_pub, (uint32_t)s->pol.tried);
     ioq_stream_status* st = &s->st;
     st->rate = s->rate;
     st->channels = s->channels;
@@ -1509,11 +1511,13 @@ IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out) {
     if (!s || !out) return IOQ_ERR_BAD_ARG;
     ioq_p_lock(&g_lock);
     *out = s->st;
+    /* The service thread publishes the initial policy with the endpoint.
+       Callback updates remain lock-free within that session. */
+    out->learned = (int32_t)ioq_ld(&s->learned_pub);
+    out->tried = (int32_t)ioq_ld(&s->tried_pub);
     ioq_p_unlock(&g_lock);
     out->volume = ioq_ldf(&s->vol_bits);
     out->rt = (int32_t)ioq_ld(&s->rt);
-    out->learned = (int32_t)ioq_ld(&s->learned_pub);
-    out->tried = (int32_t)ioq_ld(&s->tried_pub);
     out->callbacks = ioq_ld(&s->callbacks);
     out->glitches = ioq_ld(&s->glitches);
     out->late = ioq_ld(&s->late);

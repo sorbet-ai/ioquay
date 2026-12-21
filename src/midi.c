@@ -103,6 +103,7 @@ typedef struct {
     /* under the deliver lock */
     int live;
     uint32_t session;
+    uint32_t next_delivery, serving;
     uint32_t messages;
     int64_t last_us;
     ioq_midi_parser parser;
@@ -235,6 +236,21 @@ static void ring_push(int slot, const uint8_t* pk, int64_t t) {
 /* the input's delivery is current: open, and the same open (g_deliver held) */
 static int is_live(const mdev* d, uint32_t session) { return d->live && d->session == session; }
 
+/* Serialize each input, including a batch that temporarily lets other
+ * inputs and close/set_sinks through while waiting for room. Tickets
+ * belong to one open only. A close cancels all its waiters. */
+static int begin_delivery(mdev* d, uint32_t session) {
+    if (!is_live(d, session)) return 0;
+    const uint32_t ticket = d->next_delivery++;
+    while (d->serving != ticket) {
+        ioq_p_unlock(&g_deliver);
+        ioq_sleep_ms(1);
+        ioq_p_lock(&g_deliver);
+        if (!is_live(d, session)) return 0;
+    }
+    return 1;
+}
+
 /* k packets of a MIDI 1.0 input (d, session) to the sinks (g_deliver held): to midi1 when it is
    set, else to ump as MIDI 1.0 in UMP (type 2, group 0). midi1 takes all or none; none (0) is the
    receiver's room full (sv_midi_write: the board's unsent MIDI), so they are written again every
@@ -273,7 +289,7 @@ static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int6
     int total = 0;
     ioq_p_lock(&g_deliver);
     mdev* d = &M.dev[slot];
-    if (is_live(d, session)) {
+    if (begin_delivery(d, session)) {
         while (n > 0 && is_live(d, session)) { /* (to_midi1 lets the lock go: the input may close) */
             int used = 0;
             const int k = ioq_midi_parse(&d->parser, bytes, n, pk, 64, &used); /* (64: to_sinks' words) */
@@ -290,6 +306,7 @@ static int deliver(int slot, uint32_t session, const uint8_t* bytes, int n, int6
             to_sinks(d, session, pk, k);
             t_delivering = 0;
         }
+        if (is_live(d, session)) d->serving++;
     }
     ioq_p_unlock(&g_deliver);
     return total;
@@ -322,7 +339,7 @@ int ioq_midi_deliver_ump(int slot, uint32_t session, const uint32_t* words, int 
     int packets = 0;
     ioq_p_lock(&g_deliver);
     mdev* d = &M.dev[slot];
-    if (is_live(d, session)) {
+    if (begin_delivery(d, session)) {
         for (int i = 0; i < n; i += ioq_ump_words(words[i])) {
             ring_push_ump(slot, words[i], t);
             packets++;
@@ -334,6 +351,7 @@ int ioq_midi_deliver_ump(int slot, uint32_t session, const uint32_t* words, int 
         t_delivering = 1;
         if (M.ump) M.ump(M.user, words, n);
         t_delivering = 0;
+        d->serving++;
     }
     ioq_p_unlock(&g_deliver);
     return packets;
@@ -343,6 +361,7 @@ static void set_live(mdev* d, int live) {
     ioq_p_lock(&g_deliver);
     if (live) {
         d->session++;
+        d->next_delivery = d->serving = 0;
         ioq_midi_parser_reset(&d->parser);
     }
     d->live = live;
@@ -988,6 +1007,15 @@ static int find(const char* id) {
 static void reset_slot(int slot, const char* id) {
     mdev* d = &M.dev[slot];
     ioq_p_lock(&g_deliver);
+    /* A monitor event carries only a slot. Remove events for its old
+       owner before the slot can name another device, preserving FIFO. */
+    uint32_t tail = M.rr;
+    for (uint32_t i = M.rr; i != M.rw; ++i) {
+        const ioq_midi_event event = M.ring[i % IOQ_MIDI_RING];
+        if (event.device == slot) M.lost++;
+        else M.ring[tail++ % IOQ_MIDI_RING] = event;
+    }
+    M.rw = tail;
     const uint32_t session = d->session;
     memset(d, 0, sizeof(*d));
     d->session = session;
@@ -1005,7 +1033,7 @@ static int alloc_slot(const char* id) {
             best = i;
             break;
         }
-        if (!d->listed && !d->open && !d->is_virtual && (best < 0 || d->seen < M.dev[best].seen)) best = i;
+        if (!d->present && !d->listed && !d->open && !d->is_virtual && (best < 0 || d->seen < M.dev[best].seen)) best = i;
     }
     if (best >= 0) reset_slot(best, id);
     return best;
@@ -1053,23 +1081,46 @@ static int refresh_locked(void) {
             if (d->used && d->open && !d->is_virtual && !kept[i] && strcmp(d->key, M.os[j].key) == 0) {
                 slot_of[j] = i;
                 kept[i] = 1;
-                if (strcmp(d->id, M.os[j].id) != 0) spare[nspare++] = j;
             }
         }
+    }
+    /* Only ids not retained by ANY open port are free to reassign. */
+    for (int j = 0; j < n; j++) {
+        if (slot_of[j] < 0) continue;
+        const int s = find(M.os[j].id);
+        if (s < 0 || (!kept[s] && !M.dev[s].is_virtual)) spare[nspare++] = j;
     }
     int order[IOQ_MIDI_MAX], k = 0, next_spare = 0;
     for (int j = 0; j < n; j++) {
         int s = slot_of[j];
         if (s < 0) {
             s = find(M.os[j].id);
-            if (s >= 0 && M.dev[s].is_virtual) continue; /* the system's id wins only when no virtual one has it */
+            if (s >= 0 && M.dev[s].is_virtual) {
+                slot_of[j] = -2; /* the virtual device keeps this id */
+                continue;
+            }
             if (s >= 0 && kept[s]) {
                 /* its id is an open input's, kept with its own port: this port takes a freed id */
-                if (next_spare >= nspare) continue;
+                if (next_spare >= nspare) {
+                    slot_of[j] = -2;
+                    continue;
+                }
                 ioq_p_copy(M.os[j].id, M.os[spare[next_spare++]].id, sizeof(M.os[j].id));
                 s = find(M.os[j].id);
             }
         }
+        slot_of[j] = s;
+        if (s >= 0) M.dev[s].present = 1;
+    }
+    /* Reclaim disappeared, closed slots even at capacity. Reserve the
+       retained slots above and every newly allocated slot as we go. */
+    for (int i = 0; i < IOQ_MIDI_MAX; i++) {
+        mdev* d = &M.dev[i];
+        if (!d->present && !d->open && !d->gone && !d->is_virtual) d->listed = 0;
+    }
+    for (int j = 0; j < n; j++) {
+        int s = slot_of[j];
+        if (s == -2) continue;
         if (s < 0) s = alloc_slot(M.os[j].id);
         if (s < 0) continue;
         mdev* d = &M.dev[s];
@@ -1320,7 +1371,7 @@ static int whole_packets(const uint32_t* words, int n) {
 }
 
 IOQ_API int32_t ioq_midi_inject_ump(const char* id, const uint32_t* words, int32_t n) {
-    if (!id || !id[0] || (n > 0 && !words) || n < 0 || !whole_packets(words, n)) return IOQ_ERR_BAD_ARG;
+    if (!id || !id[0] || strlen(id) >= sizeof(M.dev[0].id) || (n > 0 && !words) || n < 0 || !whole_packets(words, n)) return IOQ_ERR_BAD_ARG;
     ioq_p_lock(&g_table);
     const int s = inject_slot(id, 2);
     if (s < 0) {
@@ -1346,7 +1397,7 @@ IOQ_API int32_t ioq_midi2_status(char* out, int32_t max) {
 }
 
 IOQ_API int32_t ioq_midi_inject(const char* id, const uint8_t* bytes, int32_t n) {
-    if (!id || !id[0] || (n > 0 && !bytes) || n < 0) return IOQ_ERR_BAD_ARG;
+    if (!id || !id[0] || strlen(id) >= sizeof(M.dev[0].id) || (n > 0 && !bytes) || n < 0) return IOQ_ERR_BAD_ARG;
     ioq_p_lock(&g_table);
     const int s = inject_slot(id, 1);
     if (s < 0) {
