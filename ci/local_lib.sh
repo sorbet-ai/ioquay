@@ -28,7 +28,10 @@
 #                docker   the linux jobs; lane i is CPUs 4i..4i+3 (in $CI_DOCKER_ARGS): Docker's
 #                         CPUs in lanes of 4, on Windows less the windows lanes
 #                windows  the windows jobs: 2 lanes
-#                mac      the mac jobs: 2 lanes
+#                mac      the mac jobs: 2 lanes, in the Mac's own queue (its ci.queue, else
+#                         ~/.cache/ci-queue), so that every machine driving it takes turns
+#                         with every other; from another machine the ticket is taken on the
+#                         Mac when the job starts there, and its wait counts in its time
 #              The order: run by run as they started, and in a run by the order of its jobs in
 #              ci_init's list, which names the longest first (so that the longest job waits behind
 #              no short one of its own run; ci/local.sh calls ci_job in that order, and each call
@@ -405,15 +408,24 @@ trap 'exit 143' TERM
   fi
 ) < /dev/null > /dev/null 2>&1 &
 MAC
-    declare -p name commit run fresh keep j ref
-    declare -f ci_take ci_stale ci_end_containers ci_lease ci_sync
+    local queued=1
+    case " ${light:-} " in *" $j "*) queued=0 ;; esac
+    declare -p name commit run fresh keep j ref ci_all queued
+    declare -f ci_take ci_stale ci_end_containers ci_lease ci_sync ci_release_run ci_lanes ci_rank ci_ticket ci_lane
     cat << 'MAC'
-host="$(hostname)"
-ci_lease "$HOME/ci-work/$name/$j"
+host="$(hostname)" os=macos ticket="" lane=""
+queue="$(git config --get ci.queue || echo "$(dirname "$(git config --get ci.work || echo "$HOME/.cache/ci-work")")/ci-queue")"
 # (as ci_here's: a job cut short leaves its lease, for the next to take over; cut short too: a
-# job whose session went, which may have ended on a write to it, SIGPIPE)
-trap 'if ps -p "$PPID" > /dev/null 2>&1; then rm -rf "$slot.lock"; fi; git --git-dir="$HOME/ci-work/$name.git" update-ref -d "$ref"' EXIT
-trap 'trap - EXIT; git --git-dir="$HOME/ci-work/$name.git" update-ref -d "$ref"; exit 143' TERM
+# job whose session went, which may have ended on a write to it, SIGPIPE. Its ticket and lane end
+# with it)
+trap 'ci_release_run "$lane" "$ticket"; if [ -n "${slot:-}" ] && ps -p "$PPID" > /dev/null 2>&1; then rm -rf "$slot.lock"; fi; git --git-dir="$HOME/ci-work/$name.git" update-ref -d "$ref"' EXIT
+trap 'trap - EXIT; ci_release_run "$lane" "$ticket"; git --git-dir="$HOME/ci-work/$name.git" update-ref -d "$ref"; exit 143' TERM
+if [ "$queued" = 1 ]; then
+  ci_ticket "$j" mac
+  ci_lane "$j" mac
+  echo "  $j: on mac lane ${lane##*.}"
+fi
+ci_lease "$HOME/ci-work/$name/$j"
 [ "$fresh" = 0 ] || rm -rf "$slot"
 ci_sync "$slot" "$HOME/ci-work/$name.git" "$ref"
 cd "$slot"
@@ -429,7 +441,7 @@ ci_job() {
   local j="$1" where="$2" res="" ticket=""
   shift 2
   ci_wants "$j" || return 0
-  case "$where:$os" in linux:*) res=docker ;; windows:windows) res=windows ;; mac:*) res=mac ;; esac
+  case "$where:$os" in linux:*) res=docker ;; windows:windows) res=windows ;; mac:macos) res=mac ;; esac
   case " ${light:-} " in *" $j "*) res="" ;; esac
   [ -z "$res" ] || ci_ticket "$j" "$res"
   # (stdin: nothing. With job control on, a background job keeps the terminal's, and an ssh of it
