@@ -41,17 +41,25 @@ int main(int argc, char** argv) {
         return made == 2 ? 0 : 1;
     }
 
-    if (ioq_midi_init("ioquay example") != IOQ_OK) {
-        fprintf(stderr, "no MIDI system\n");
+    int32_t r = ioq_midi_init("ioquay example");
+    if (r != IOQ_OK) {
+        fprintf(stderr, "no MIDI system: %s\n", ioq_error_name(r));
         return 1;
     }
-    int n = ioq_midi_count();
+    /* The list first (opening refreshes it), one input per port: two entries with the same link are
+       two views of one port (a MIDI 2.0 endpoint and its MIDI 1.0 port): the first listed is kept. */
+    static ioq_midi_device list[IOQ_MIDI_MAX];
+    int n = 0;
+    for (int i = 0; i < ioq_midi_count() && n < IOQ_MIDI_MAX; i++) {
+        if (ioq_midi_get(i, &list[n]) != IOQ_OK) continue;
+        int seen = 0;
+        for (int j = 0; j < n && list[n].link[0]; j++) seen |= strcmp(list[j].link, list[n].link) == 0;
+        if (!seen) n++;
+    }
     for (int i = 0; i < n; i++) {
-        ioq_midi_device d;
-        if (ioq_midi_get(i, &d) != IOQ_OK) continue;
-        int32_t r = ioq_midi_open(d.id);
-        printf("%s %s (%s)\n", r == IOQ_OK ? "listening to" : "could not open", d.name,
-               d.protocol == 2 ? "MIDI 2.0" : "MIDI 1.0");
+        r = ioq_midi_open(list[i].id);
+        if (r == IOQ_OK) printf("listening to %s (%s)\n", list[i].name, list[i].protocol == 2 ? "MIDI 2.0" : "MIDI 1.0");
+        else printf("could not open %s: %s\n", list[i].name, ioq_error_name(r));
     }
     int64_t until = ioq_clock_us() + (int64_t)(seconds * 1e6);
     while (ioq_clock_us() < until) ioq_sleep_ms(100);

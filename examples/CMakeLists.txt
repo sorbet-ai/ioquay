@@ -16,7 +16,7 @@ project(ioquay_examples C)
 
 option(IOQ_EXAMPLES_FIND_PACKAGE "ioquay installed (find_package) rather than its source (FetchContent)" OFF)
 if(IOQ_EXAMPLES_FIND_PACKAGE)
-  find_package(ioquay 3 CONFIG REQUIRED)
+  find_package(ioquay 4 CONFIG REQUIRED)
 else()
   include(FetchContent)
   FetchContent_Declare(ioquay GIT_REPOSITORY https://github.com/sorbet-ai/ioquay.git GIT_TAG main GIT_SUBMODULES_RECURSE TRUE)

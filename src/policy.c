@@ -1,9 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 Sorbet AI
  * SPDX-License-Identifier: Apache-2.0
  *
- * The period, exclusive and Bluetooth policy: see policy.h. */
+ * The period, exclusive and Bluetooth policy (see policy.h), and the buses' and the errors' names. */
 #include "policy.h"
 #include "ioquay.h"
+#include "ioquay_midi.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -70,6 +71,28 @@ static const char* const bus_labels[] = {"unknown", "USB", "Bluetooth", "built-i
 
 IOQ_API const char* ioq_bus_name(int32_t bus) { return bus >= 0 && bus <= IOQ_BUS_PCI ? bus_names[bus] : NULL; }
 IOQ_API const char* ioq_bus_label(int32_t bus) { return bus >= 0 && bus <= IOQ_BUS_PCI ? bus_labels[bus] : NULL; }
+
+IOQ_API const char* ioq_error_name(int32_t error) {
+#define IOQ_NAME(e) \
+    case e: return #e
+    switch (error) {
+        IOQ_NAME(IOQ_OK);
+        IOQ_NAME(IOQ_ERR_NO_CONTEXT);
+        IOQ_NAME(IOQ_ERR_NOT_FOUND);
+        IOQ_NAME(IOQ_ERR_OPEN);
+        IOQ_NAME(IOQ_ERR_PERMISSION);
+        IOQ_NAME(IOQ_ERR_LOST);
+        IOQ_NAME(IOQ_ERR_BAD_ARG);
+        IOQ_NAME(IOQ_ERR_NOT_INITIALISED);
+        IOQ_NAME(IOQ_ERR_MIDI_IN_USE);
+        IOQ_NAME(IOQ_ERR_MIDI_OPEN);
+        IOQ_NAME(IOQ_ERR_MIDI_GONE);
+        IOQ_NAME(IOQ_ERR_MIDI_SYSTEM);
+        IOQ_NAME(IOQ_ERR_MIDI_FULL);
+        default: return NULL;
+    }
+#undef IOQ_NAME
+}
 
 IOQ_API int32_t ioq_bus_from_text(const char* text) {
     char s[2048];

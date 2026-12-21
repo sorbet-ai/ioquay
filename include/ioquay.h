@@ -15,6 +15,8 @@
  *     a stream whose device fails keeps calling its callback in real time without it;
  *   - real-time scheduling (MMCSS "Pro Audio" critical, 1 ms timer, no power throttling on Windows).
  *
+ * Errors are IOQ_ERR_* below and IOQ_ERR_MIDI_* (ioquay_midi.h); ioq_error_name names any of them.
+ *
  * Every device operation runs on one service thread of this library (COM, Core Audio and ALSA are
  * only ever touched there); calls that open or close wait for it. Every string is UTF-8. Every
  * function is safe to call from any thread, except from inside a stream's callbacks; ioq_init and
@@ -36,7 +38,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a struct or a function below changes. */
-#define IOQ_API_VERSION 3
+#define IOQ_API_VERSION 4
 
 /* backends (ioq_init) */
 #define IOQ_BACKEND_SYSTEM 0 /* WASAPI, Core Audio, ALSA */
@@ -52,6 +54,9 @@ extern "C" {
 #define IOQ_ERR_LOST -6          /* the device went away while running */
 #define IOQ_ERR_BAD_ARG -10
 #define IOQ_ERR_NOT_INITIALISED -11 /* before ioq_init (or after ioq_shutdown) */
+/* An error's name as the headers define it ("IOQ_OK", "IOQ_ERR_NOT_FOUND", "IOQ_ERR_MIDI_GONE", ...),
+ * for a log or a message; NULL for no such error. */
+IOQ_API const char* ioq_error_name(int32_t error);
 
 /* limits */
 #define IOQ_MAX_DEVICES 64 /* inputs, and outputs, an enumeration lists (more are left out) */

@@ -181,6 +181,11 @@ static void test_policy(void) {
               strcmp(ioq_bus_name(IOQ_BUS_PCI), "pci") == 0 && strcmp(ioq_bus_label(IOQ_BUS_BUILTIN), "built-in") == 0 &&
               strcmp(ioq_bus_label(IOQ_BUS_USB), "USB") == 0 && !ioq_bus_name(8) && !ioq_bus_label(-1),
           "bus: its key and its text (ioq_bus_name, ioq_bus_label); none for no such bus");
+    check(strcmp(ioq_error_name(IOQ_OK), "IOQ_OK") == 0 && strcmp(ioq_error_name(IOQ_ERR_NOT_FOUND), "IOQ_ERR_NOT_FOUND") == 0 &&
+              strcmp(ioq_error_name(IOQ_ERR_NOT_INITIALISED), "IOQ_ERR_NOT_INITIALISED") == 0 &&
+              strcmp(ioq_error_name(IOQ_ERR_MIDI_GONE), "IOQ_ERR_MIDI_GONE") == 0 && strcmp(ioq_error_name(IOQ_ERR_MIDI_FULL), "IOQ_ERR_MIDI_FULL") == 0 &&
+              !ioq_error_name(-4) && !ioq_error_name(1),
+          "errors: each one's name, the audio's and MIDI's (ioq_error_name); none for no such error");
 }
 
 /* ---------------------------------------------------------------- sessions */

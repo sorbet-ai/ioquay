@@ -9,8 +9,9 @@
 
 int main(int argc, char** argv) {
     int null = argc > 1 && strcmp(argv[1], "--null") == 0;
-    if (ioq_init(null ? IOQ_BACKEND_NULL : IOQ_BACKEND_SYSTEM) != IOQ_OK) {
-        fprintf(stderr, "no audio system\n");
+    int32_t r = ioq_init(null ? IOQ_BACKEND_NULL : IOQ_BACKEND_SYSTEM);
+    if (r != IOQ_OK) {
+        fprintf(stderr, "no audio system: %s\n", ioq_error_name(r));
         return 1;
     }
     ioq_enumerate();

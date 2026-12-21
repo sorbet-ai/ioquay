@@ -27,7 +27,11 @@ static void fill(void* user, float* data, const ioq_block* b) {
 int main(int argc, char** argv) {
     int null = argc > 1 && strcmp(argv[1], "--null") == 0;
     double seconds = argc > 1 + null ? atof(argv[1 + null]) : 1.0;
-    if (ioq_init(null ? IOQ_BACKEND_NULL : IOQ_BACKEND_SYSTEM) != IOQ_OK) return 1;
+    int32_t r = ioq_init(null ? IOQ_BACKEND_NULL : IOQ_BACKEND_SYSTEM);
+    if (r != IOQ_OK) {
+        fprintf(stderr, "no audio system: %s\n", ioq_error_name(r));
+        return 1;
+    }
 
     ioq_stream_config c;
     memset(&c, 0, sizeof c); /* the default output, shared, its own rate, 2 channels */
@@ -36,14 +40,15 @@ int main(int argc, char** argv) {
     tone_state t = {0};
     ioq_callbacks cb = {fill, NULL, NULL, &t};
     ioq_stream* s = ioq_stream_open(&c, &cb);
-    if (!s) {
+    if (!s) { /* (a bad argument, no memory, or IOQ_MAX_STREAMS open already) */
+        fprintf(stderr, "no stream\n");
         ioq_shutdown();
         return 1;
     }
     ioq_stream_status st;
     ioq_stream_status_get(s, &st);
     if (st.state != IOQ_STREAM_RUNNING) {
-        fprintf(stderr, "the output did not open: error %d, system code %d\n", st.error, st.os_result);
+        fprintf(stderr, "the output did not open: %s (miniaudio's code %d)\n", ioq_error_name(st.error), st.os_result);
         ioq_stream_close(s);
         ioq_shutdown();
         return 1;
