@@ -500,6 +500,25 @@ static void test_swap_while_refused(void) {
     ioq_midi_close("selftest-swapped");
 }
 
+#if defined(__APPLE__)
+/* CoreMIDI: each packet of a list at its own time stamp */
+static void test_stamps(void) {
+    for (int ump = 0; ump < 2; ump++) {
+        const char* id = ump ? "selftest stamps 2" : "selftest stamps";
+        ioq_midi_event ev[64];
+        while (ioq_midi_events(ev, 64) > 0) {}
+        const int32_t r = ioq_midi_test_stamps(id, ump);
+        const int n = ioq_midi_events(ev, 64);
+        const int64_t d = n == 2 ? ev[1].t_us - ev[0].t_us : 0;
+        char line[200];
+        snprintf(line, sizeof(line), "midi %s: two packets of a list 10 ms apart: each message at its packet's time (%d messages, %lld us apart)", ump ? "2.0" : "1.0", n,
+                 (long long)d);
+        check(r == IOQ_OK && n == 2 && d >= 9900 && d <= 10100, line);
+        ioq_midi_close(id);
+    }
+}
+#endif
+
 /* the device with that id in the list: 1 found */
 static int listed(const char* id, ioq_midi_device* d) {
     for (int i = 0; i < ioq_midi_count(); i++)
@@ -552,6 +571,56 @@ static void test_same_names(void) {
     ioq_midi_refresh();
 }
 
+/* ids from names: the name, then "#2", "#3", ... none of them another port's name or id */
+static void test_name_ids(void) {
+    ioq_test_midi_port p[4] = {port("", "Foo: Bar", "k1"), port("", "Foo: Bar#2", "k2"), port("", "Foo: Bar", "k3"), port("Foo: Bar#4", "Other", "k4")};
+    ioq_test_midi_system(p, 4);
+    ioq_midi_refresh();
+    char got[4][256] = {{0}};
+    ioq_midi_device d;
+    for (int i = 0; i < ioq_midi_count() && i < 4; i++)
+        if (ioq_midi_get(i, &d) == IOQ_OK) snprintf(got[i], sizeof(got[i]), "%s", d.id);
+    char line[700];
+    snprintf(line, sizeof(line), "midi: ids from names, unique and no other port's name (%.40s | %.40s | %.40s | %.40s)", got[0], got[1], got[2], got[3]);
+    check(ioq_midi_count() == 4 && strcmp(got[0], "Foo: Bar") == 0 && strcmp(got[1], "Foo: Bar#2") == 0 && strcmp(got[2], "Foo: Bar#3") == 0 &&
+              strcmp(got[3], "Foo: Bar#4") == 0,
+          line);
+    ioq_test_midi_port q[3] = {port("", "Foo: Bar", "k1"), port("", "Foo: Bar", "k3"), port("", "Foo: Bar#2", "k2")};
+    ioq_test_midi_system(q, 3);
+    ioq_midi_refresh();
+    for (int i = 0; i < ioq_midi_count() && i < 3; i++)
+        if (ioq_midi_get(i, &d) == IOQ_OK) snprintf(got[i], sizeof(got[i]), "%s", d.id);
+    snprintf(line, sizeof(line), "midi: a duplicate's id skips a later port's name (%.40s | %.40s | %.40s)", got[0], got[1], got[2]);
+    check(ioq_midi_count() == 3 && strcmp(got[0], "Foo: Bar") == 0 && strcmp(got[1], "Foo: Bar#3") == 0 && strcmp(got[2], "Foo: Bar#2") == 0, line);
+    ioq_test_midi_system(NULL, -1);
+    ioq_midi_refresh();
+}
+
+/* a system input's slot that is no longer listed, taken by an injection: made new (its counters
+ * from 0), not the old input's */
+static void test_stale_slot(void) {
+    ioq_test_midi_port a[1] = {port("Stale", "Stale", "ks")};
+    ioq_test_midi_system(a, 1);
+    ioq_midi_refresh();
+    static const uint8_t on[] = {0x90, 0x40, 0x40, 0x80, 0x40, 0x00, 0x90, 0x41, 0x40};
+    const int opened = ioq_midi_open("Stale") == IOQ_OK && ioq_midi_inject("Stale", on, (int32_t)sizeof(on)) == 3;
+    ioq_midi_close("Stale");
+    ioq_test_midi_system(a, 0);
+    ioq_midi_refresh();
+    ioq_midi_device d;
+    const int unlisted = !listed("Stale", &d);
+    const int32_t r = ioq_midi_inject("Stale", on, 3);
+    const int l = listed("Stale", &d);
+    char line[300];
+    snprintf(line, sizeof(line), "midi: an unlisted input's slot made virtual by an injection starts afresh (%u messages)", l ? d.messages : 0);
+    check(opened && unlisted && r == 1 && l && d.is_virtual && d.messages == 1, line);
+    ioq_midi_close("Stale");
+    ioq_test_midi_system(NULL, -1);
+    ioq_midi_refresh();
+    ioq_midi_event ev[64];
+    while (ioq_midi_events(ev, 64) > 0) {}
+}
+
 #if defined(_WIN32)
 /* a Windows MIDI Services endpoint's MIDI 1.0 ports and the WinMM inputs: linked by number and name */
 static void test_wms_link(void) {
@@ -582,6 +651,11 @@ void ioq_selftest_midi(void (*say_fn)(const char* fmt, ...), void (*check_fn)(in
         test_close_while_refused();
         test_swap_while_refused();
         test_same_names();
+        test_name_ids();
+        test_stale_slot();
+#if defined(__APPLE__)
+        test_stamps();
+#endif
         test_swap();
         test_ump();
         test_type2();

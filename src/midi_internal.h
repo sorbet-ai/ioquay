@@ -28,6 +28,11 @@ int ioq_midi_parse(ioq_midi_parser* p, const uint8_t* in, int n, uint8_t* out, i
 #ifdef IOQ_TESTING
 /* the self-test's MIDI part (selftest_midi.c); say/check are selftest.c's */
 void ioq_selftest_midi(void (*say)(const char* fmt, ...), void (*check)(int ok, const char* what));
+#if defined(__APPLE__)
+/* CoreMIDI's read procs (ump 1: the MIDI 2.0 one) on a list of two packets stamped 10 ms apart, a
+ * note on then off, as the virtual input id (made, or made new) */
+int ioq_midi_test_stamps(const char* id, int ump);
+#endif
 #endif
 int ioq_midi_internal_inited(void);
 

@@ -172,9 +172,7 @@ extern "C" int ioq_wms_init(void) {
 extern "C" void ioq_wms_status(char* out, int max) {
     if (!out || max <= 0) return;
     std::lock_guard<std::mutex> l(g_why_m);
-    const size_t n = g_why.size() < (size_t)max - 1 ? g_why.size() : (size_t)max - 1;
-    memcpy(out, g_why.data(), n);
-    out[n] = 0;
+    ioq_p_copy(out, g_why.c_str(), (size_t)max);
 }
 
 extern "C" void ioq_wms_shutdown(void) {
@@ -221,10 +219,8 @@ extern "C" int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
                 const std::string id = kPrefix + utf8(e.EndpointDeviceId());
                 const std::string name = utf8(e.Name());
                 if (id.size() >= sizeof(out[k].id)) continue;
-                strncpy(out[k].id, id.c_str(), sizeof(out[k].id) - 1);
-                out[k].id[sizeof(out[k].id) - 1] = 0;
-                strncpy(out[k].name, name.empty() ? "MIDI 2.0 endpoint" : name.c_str(), sizeof(out[k].name) - 1);
-                out[k].name[sizeof(out[k].name) - 1] = 0;
+                ioq_p_copy(out[k].id, id.c_str(), sizeof(out[k].id)); // (whole: longer ones are skipped above)
+                ioq_p_copy(out[k].name, name.empty() ? "MIDI 2.0 endpoint" : name.c_str(), sizeof(out[k].name));
                 // the WinMM ports the service makes for this endpoint (the same device twice otherwise)
                 out[k].midi1_count = 0;
                 try {
@@ -234,8 +230,7 @@ extern "C" int ioq_wms_enumerate(ioq_wms_endpoint* out, int max) {
                         const int j = out[k].midi1_count++;
                         out[k].midi1_number[j] = (int)p.Number();
                         const std::string pn = utf8(p.Name());
-                        strncpy(out[k].midi1_name[j], pn.c_str(), sizeof(out[k].midi1_name[j]) - 1);
-                        out[k].midi1_name[j][sizeof(out[k].midi1_name[j]) - 1] = 0;
+                        ioq_p_copy(out[k].midi1_name[j], pn.c_str(), sizeof(out[k].midi1_name[j]));
                     }
                 } catch (...) {
                 }

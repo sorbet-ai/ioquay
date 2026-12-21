@@ -77,9 +77,9 @@ IOQ_API int32_t ioq_test_midi_sink_read(uint8_t* out, int32_t max);
 IOQ_API int32_t ioq_test_ump_sink(void* user, const uint32_t* words, int32_t n);
 IOQ_API int32_t ioq_test_ump_sink_read(uint32_t* out, int32_t max);
 /* A fake system's MIDI inputs instead of the system's (n < 0: the system's again): ioq_midi_refresh
- * lists them by their ids (as the system's enumeration would give them, "#2" and all) and keys (the
- * port behind the id: an open input stays with its port); opening one opens nothing. Works without
- * ioq_midi_init. */
+ * lists them by their ids (as a system that names its own, CoreMIDI's or an endpoint's; id "": as
+ * WinMM's and ALSA's, the id made from the name, "#2" and all) and keys (the port behind the id: an
+ * open input stays with its port); opening one opens nothing. Works without ioq_midi_init. */
 typedef struct ioq_test_midi_port {
     char id[256], name[256], key[256];
 } ioq_test_midi_port;

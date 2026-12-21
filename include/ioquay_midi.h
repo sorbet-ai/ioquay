@@ -28,9 +28,9 @@
  * velocity 0 passes unchanged. Inside a sink, ioq_midi_current says which input and when.
  *
  * Devices are kept by a stable id: macOS, the source's kMIDIPropertyUniqueID in decimal; Windows,
- * the device name, with "#2", "#3", ... appended for duplicates in enumeration order (WinMM's
- * indices shift on hot-plug), or the MIDI 2.0 endpoint's id; Linux, "client name: port name", with
- * " 2", " 3", ... for duplicates. Each id keeps its slot number (ioq_midi_device.slot) while the
+ * the device name (WinMM's indices shift on hot-plug), or the MIDI 2.0 endpoint's id; Linux,
+ * "client name: port name". A name taken already gets "#2", "#3", ... in enumeration order, the
+ * first that is no other input's name or id: no two inputs share an id, on every system. Each id keeps its slot number (ioq_midi_device.slot) while the
  * library stays initialised. An open input stays with its port (WinMM: its device interface; ALSA:
  * its client and port): when one of two same-named devices goes, the other keeps the id it was
  * opened under while open, though the system now enumerates it under the first's. There is no

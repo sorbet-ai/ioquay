@@ -37,6 +37,7 @@
 #if defined(__APPLE__)
 #  include <CoreFoundation/CoreFoundation.h>
 #  include <CoreMIDI/CoreMIDI.h>
+#  include <mach/mach_time.h>
 #elif defined(IOQ_ALSA_SEQ)
 #  include <alsa/asoundlib.h>
 #  include <poll.h>
@@ -121,8 +122,8 @@ typedef struct {
 #endif
 } mdev;
 
-/* One input of the system's enumeration. id: what the app keeps (stable across runs: a name with
- * "#2" for the same name again, an endpoint's id); key: the port itself, while it is plugged in
+/* One input of the system's enumeration. id: what the app keeps (stable across runs: its name, made
+ * unique by ids_from_names, or a CoreMIDI source's or an endpoint's id); key: the port itself, while it is plugged in
  * (WinMM: its device interface and the port's place on it; ALSA: the client and port; CoreMIDI and
  * Windows MIDI Services: the id), "" when the system does not say. Same-named ports' ids follow
  * the enumeration order, which shifts when one goes; an open input stays with its key. */
@@ -184,6 +185,35 @@ static IOQ_TLS int t_slot, t_delivering;
 static IOQ_TLS int64_t t_time;
 
 static void* refcon(int slot, uint32_t session) { return (void*)(uintptr_t)(((uintptr_t)session << 8) | (uintptr_t)slot); }
+
+/* ======================================================================== ids */
+
+/* c is another port's id already, or (suffixed) another port's name */
+static int id_taken(const osdev* o, int n, int self, const char* c, int suffixed) {
+    for (int i = 0; i < n; i++)
+        if (i != self && ((o[i].id[0] && strcmp(o[i].id, c) == 0) || (suffixed && strcmp(o[i].name, c) == 0))) return 1;
+    return 0;
+}
+
+/* The ids of the ports the system gives no id of their own (id "": WinMM's, ALSA's): in enumeration
+ * order, the name, else "<name>#2", "#3", ..., the first that is no other port's id nor any port's
+ * name, so no two ports share an id and no id is another port's name. One scheme for every system. */
+static void ids_from_names(osdev* o, int n) {
+    for (int j = 0; j < n; j++) {
+        if (o[j].id[0]) continue;
+        char base[240]; /* (room for the suffix: the ids stay apart however long the name) */
+        ioq_p_copy(base, o[j].name, sizeof(base));
+        for (int k = 1;; k++) {
+            char c[256];
+            if (k == 1) ioq_p_copy(c, o[j].name, sizeof(c));
+            else snprintf(c, sizeof(c), "%s#%d", base, k);
+            if (!id_taken(o, n, j, c, k > 1)) { /* (at most 2n candidates are taken) */
+                ioq_p_copy(o[j].id, c, sizeof(o[j].id));
+                break;
+            }
+        }
+    }
+}
 
 /* ======================================================================== delivery */
 
@@ -404,13 +434,8 @@ static int os_enumerate(osdev* out, int max) {
         char name[256];
         int w = WideCharToMultiByte(CP_UTF8, 0, caps.szPname, -1, name, (int)sizeof(name), NULL, NULL);
         if (w <= 0) ioq_p_copy(name, "MIDI input", sizeof(name));
-        /* the name, then "#2", "#3" for the same name again, in enumeration order */
-        int dup = 1;
-        for (int j = 0; j < k; j++)
-            if (strcmp(out[j].name, name) == 0) dup++;
         ioq_p_copy(out[k].name, name, sizeof(out[k].name));
-        if (dup == 1) ioq_p_copy(out[k].id, name, sizeof(out[k].id));
-        else snprintf(out[k].id, sizeof(out[k].id), "%s#%d", name, dup);
+        out[k].id[0] = 0; /* (from its name: ids_from_names) */
         /* the key: the device interface, and the port's place among its ports (in index order) */
         char path[240];
         winmm_interface(i, path, (int)sizeof(path));
@@ -509,13 +534,22 @@ static void mac_read(const MIDIPacketList* pl, void* port_ref, void* conn_ref) {
     const uintptr_t rc = (uintptr_t)conn_ref;
     const int slot = (int)(rc & 0xFF);
     const uint32_t session = (uint32_t)(rc >> 8);
-    /* the packet list in one pass (one sink call), batched up to 1 KB; a message may span packets */
+    /* the packet list in one pass, a sink call per run of packets of one time stamp (each message at
+       its packet's time), batched up to 1 KB; a message may span packets (the parser carries it) */
     uint8_t buf[1024];
     int n = 0;
+    MIDITimeStamp ts = 0;
     int64_t t = 0;
     const MIDIPacket* p = &pl->packet[0];
     for (UInt32 i = 0; i < pl->numPackets; i++) {
-        if (!t) t = p->timeStamp ? (int64_t)ioq_p_device_time_us((uint64_t)p->timeStamp) : now_us();
+        if (n && p->timeStamp != ts) {
+            deliver(slot, session, buf, n, t);
+            n = 0;
+        }
+        if (!n) {
+            ts = p->timeStamp;
+            t = ts ? (int64_t)ioq_p_device_time_us((uint64_t)ts) : now_us();
+        }
         const int len = (int)p->length;
         for (int j = 0; j < len;) {
             int c = len - j;
@@ -530,32 +564,36 @@ static void mac_read(const MIDIPacketList* pl, void* port_ref, void* conn_ref) {
         }
         p = MIDIPacketNext(p);
     }
-    if (n) deliver(slot, session, buf, n, t ? t : now_us());
+    if (n) deliver(slot, session, buf, n, t);
 }
 
 #pragma clang diagnostic pop
 
-/* a MIDI 2.0 source's event list: its packets' words, untouched, in one delivery (up to 256
- * words at a time) */
+/* a MIDI 2.0 source's event list: its packets' words, untouched, a delivery per run of packets of
+ * one time stamp (up to 256 words at a time) */
 static void mac_read_ump(const MIDIEventList* el, void* conn_ref) {
     const uintptr_t rc = (uintptr_t)conn_ref;
     const int slot = (int)(rc & 0xFF);
     const uint32_t session = (uint32_t)(rc >> 8);
     uint32_t buf[256];
     int n = 0;
+    MIDITimeStamp ts = 0;
     int64_t t = 0;
     const MIDIEventPacket* p = &el->packet[0];
     for (UInt32 i = 0; i < el->numPackets; i++) {
-        if (!t) t = p->timeStamp ? (int64_t)ioq_p_device_time_us((uint64_t)p->timeStamp) : now_us();
         const int wc = (int)p->wordCount;
-        if (n + wc > (int)(sizeof(buf) / sizeof(buf[0]))) {
+        if (n && (p->timeStamp != ts || n + wc > (int)(sizeof(buf) / sizeof(buf[0])))) {
             ioq_midi_deliver_ump(slot, session, buf, n, t);
             n = 0;
+        }
+        if (!n) {
+            ts = p->timeStamp;
+            t = ts ? (int64_t)ioq_p_device_time_us((uint64_t)ts) : now_us();
         }
         for (int j = 0; j < wc && n < (int)(sizeof(buf) / sizeof(buf[0])); j++) buf[n++] = p->words[j];
         p = MIDIEventPacketNext(p);
     }
-    if (n) ioq_midi_deliver_ump(slot, session, buf, n, t ? t : now_us());
+    if (n) ioq_midi_deliver_ump(slot, session, buf, n, t);
 }
 
 static void mac_timer(CFRunLoopTimerRef t, void* info) {
@@ -801,8 +839,8 @@ static void os_shutdown(void) {
     A.wake[0] = A.wake[1] = -1;
 }
 
-/* the readable ports of the other clients (the system's announce and timer ports aside), "client:
- * port" by name, "client: port 2" for the same name again */
+/* the readable ports of the other clients (the system's announce and timer ports aside), named
+ * "client: port" (their ids from it: ids_from_names) */
 static int os_enumerate(osdev* out, int max) {
     if (!A.seq) return 0;
     snd_seq_client_info_t* ci;
@@ -822,12 +860,8 @@ static int os_enumerate(osdev* out, int max) {
             if (caps & SND_SEQ_PORT_CAP_NO_EXPORT) continue;
             char name[256];
             snprintf(name, sizeof(name), "%s: %s", snd_seq_client_info_get_name(ci), snd_seq_port_info_get_name(pi));
-            int dup = 1;
-            for (int j = 0; j < k; j++)
-                if (strcmp(out[j].name, name) == 0) dup++;
             ioq_p_copy(out[k].name, name, sizeof(out[k].name));
-            if (dup == 1) ioq_p_copy(out[k].id, name, sizeof(out[k].id));
-            else snprintf(out[k].id, sizeof(out[k].id), "%s %d", name, dup);
+            out[k].id[0] = 0;
             out[k].protocol = 1;
             out[k].link[0] = 0;
             out[k].client = c;
@@ -900,15 +934,19 @@ static int system_on(void) {
 }
 
 static int sys_enumerate(osdev* out, int max) {
+    int n;
 #ifdef IOQ_TESTING
     if (T.on) {
-        const int n = T.n < max ? T.n : max;
+        n = T.n < max ? T.n : max;
         memcpy(out, T.os, sizeof(osdev) * (size_t)n);
+        ids_from_names(out, n);
         return n;
     }
     for (int i = 0; i < max; i++) out[i].fake = 0;
 #endif
-    return M.inited ? os_enumerate(out, max) : 0;
+    n = M.inited ? os_enumerate(out, max) : 0;
+    ids_from_names(out, n);
+    return n;
 }
 
 /* a slot bound to a port of the enumeration (its system handles, its key) */
@@ -945,6 +983,19 @@ static int find(const char* id) {
     return -1;
 }
 
+/* a slot made new for an id: nothing of what it held before (its session goes on counting, so a
+ * late callback of an earlier open never matches) */
+static void reset_slot(int slot, const char* id) {
+    mdev* d = &M.dev[slot];
+    ioq_p_lock(&g_deliver);
+    const uint32_t session = d->session;
+    memset(d, 0, sizeof(*d));
+    d->session = session;
+    ioq_p_unlock(&g_deliver);
+    d->used = 1;
+    ioq_p_copy(d->id, id, sizeof(d->id));
+}
+
 /* a slot for a new id: a free one, else the one longest unseen that is not listed nor open */
 static int alloc_slot(const char* id) {
     int best = -1;
@@ -956,15 +1007,7 @@ static int alloc_slot(const char* id) {
         }
         if (!d->listed && !d->open && !d->is_virtual && (best < 0 || d->seen < M.dev[best].seen)) best = i;
     }
-    if (best < 0) return -1;
-    mdev* d = &M.dev[best];
-    ioq_p_lock(&g_deliver);
-    const uint32_t session = d->session; /* sessions keep counting: a late callback never matches */
-    memset(d, 0, sizeof(*d));
-    d->session = session;
-    ioq_p_unlock(&g_deliver);
-    d->used = 1;
-    ioq_p_copy(d->id, id, sizeof(d->id));
+    if (best >= 0) reset_slot(best, id);
     return best;
 }
 
@@ -1249,11 +1292,13 @@ IOQ_API int32_t ioq_midi_current(int32_t* slot, int64_t* t_us) {
     return 1;
 }
 
-/* the slot of a virtual device for an injection (made when the id is no system input) */
+/* the slot of a virtual device for an injection (made when the id is no system input; a system
+ * input's slot that is no longer listed is made new for it) */
 static int inject_slot(const char* id, int protocol) {
     int s = find(id);
     if (s < 0 || (!M.dev[s].is_virtual && !M.dev[s].present && !M.dev[s].open && !M.dev[s].listed)) {
         if (s < 0) s = alloc_slot(id);
+        else reset_slot(s, id);
         if (s < 0) return -1;
         mdev* d = &M.dev[s];
         d->is_virtual = 1;
@@ -1457,6 +1502,41 @@ IOQ_API int32_t ioq_test_ump_send(const uint32_t* words, int32_t n) {
     return IOQ_ERR_NOT_FOUND;
 #endif
 }
+
+#if defined(__APPLE__)
+int ioq_midi_test_stamps(const char* id, int ump) {
+    ioq_p_lock(&g_table);
+    const int s = inject_slot(id, ump ? 2 : 1);
+    const uint32_t session = s >= 0 ? M.dev[s].session : 0;
+    ioq_p_unlock(&g_table);
+    if (s < 0) return IOQ_ERR_MIDI_FULL;
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    const MIDITimeStamp t0 = mach_absolute_time(), t1 = t0 + (MIDITimeStamp)(10000000ull * tb.denom / tb.numer); /* 10 ms later */
+    uint8_t mem[512];
+    if (ump) {
+        static const uint32_t on[2] = {0x40903C00, 0x80000000}, off[2] = {0x40803C00, 0x00000000};
+        MIDIEventList* el = (MIDIEventList*)mem;
+        MIDIEventPacket* p = MIDIEventListInit(el, kMIDIProtocol_2_0);
+        p = MIDIEventListAdd(el, sizeof(mem), p, t0, 2, on);
+        if (p) p = MIDIEventListAdd(el, sizeof(mem), p, t1, 2, off);
+        if (!p) return IOQ_ERR_BAD_ARG;
+        mac_read_ump(el, refcon(s, session));
+    } else {
+        static const Byte on[3] = {0x90, 0x3C, 0x64}, off[3] = {0x80, 0x3C, 0x00};
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        MIDIPacketList* pl = (MIDIPacketList*)mem;
+        MIDIPacket* p = MIDIPacketListInit(pl);
+        p = MIDIPacketListAdd(pl, sizeof(mem), p, t0, 3, on);
+        if (p) p = MIDIPacketListAdd(pl, sizeof(mem), p, t1, 3, off);
+#pragma clang diagnostic pop
+        if (!p) return IOQ_ERR_BAD_ARG;
+        mac_read(pl, NULL, refcon(s, session));
+    }
+    return IOQ_OK;
+}
+#endif
 #endif
 
 int ioq_midi_internal_inited(void) {
