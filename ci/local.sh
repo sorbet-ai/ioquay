@@ -5,7 +5,7 @@
 #   build-windows  on this machine, when it is Windows (Git Bash; Visual Studio as on the runner)
 #   build-macos    on this machine when it is a Mac, else on the Mac named by `git config ci.mac`
 #   build-linux    in Docker on this machine: ci/linux.Dockerfile, the ubuntu runner's twin,
-#                  on its lane's 4 CPUs (--cpuset-cpus)
+#                  on its lane's 4 CPUs ($CI_DOCKER_ARGS)
 # The self-test opens no real audio device (null and fake backends) and opens no MIDI input of this
 # machine (it lists them), as on GitHub. A slot keeps build/ (later builds are incremental).
 # Submodules come from their URLs, as on GitHub, so a submodule commit that is not pushed fails
@@ -32,11 +32,12 @@ linux_job() { # in Docker: ci/linux.Dockerfile's image, tagged by its inputs' ha
   image="ci-$name-linux:$(cat ci/linux.Dockerfile ci/common.sh ci/lib.sh ci/linux-setup.sh | git hash-object --stdin | cut -c1-12)"
   docker image inspect "$image" > /dev/null 2>&1 || docker build -t "$image" -f ci/linux.Dockerfile ci
   [ "$os" = windows ] || user="--user=$(id -u):$(id -g)"
-  MSYS_NO_PATHCONV=1 docker run --rm --cpuset-cpus="$CI_CPUS" "$user" -e JOBS -v "$(pwd -W 2> /dev/null || pwd):/src" -w /src "$image" ci/build.sh
+  # shellcheck disable=SC2086 # (its label and its lane's CPUs, split on spaces)
+  MSYS_NO_PATHCONV=1 docker run --rm $CI_DOCKER_ARGS "$user" -e JOBS -v "$(pwd -W 2> /dev/null || pwd):/src" -w /src "$image" ci/build.sh
 }
 
-ci_job build-windows windows ci/build.sh &
-ci_job build-macos mac ci/build.sh &
-ci_job build-linux linux linux_job &
+ci_job build-windows windows ci/build.sh
+ci_job build-macos mac ci/build.sh
+ci_job build-linux linux linux_job
 wait
 ci_summary

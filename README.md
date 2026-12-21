@@ -64,10 +64,12 @@ system from `pkgconfig/<config>/ioquay.pc` (or `ioquay_testing.pc`) in the build
     build/Release/ioquay_check --list           # this computer's devices (nothing is opened)
 
 Before pushing, run `ci/local.sh`: CI's jobs on this commit, here (Windows, a Mac over ssh, Linux in Docker).
-Jobs from every repository's runs take turns through one queue per machine, a lane each, so runs at once don't slow each other down;
+Jobs from every repository's runs take turns through one queue per machine, a lane each, so runs at once don't slow each other down
+(run by run, each run's longest job first); to stop a run, stop its `ci/local.sh` (never a job by a pattern): its jobs, their containers and its Mac jobs end with it.
 `ci/local.sh --affected [<base>]` runs only the jobs whose inputs changed since `<base>` (default: upstream main), for iterating.
 `ci/common.sh` and `ci/local_lib.sh` are shared with the other repositories that run their CI this
-way: this repository is their source, the others copy them at a pinned commit (`ci/common.sh`).
+way: this repository is their source, the others copy them at a pinned commit (`ci/common.sh`);
+`ci/local_lib_test.sh` (in every build job) checks the library with two runs at once.
 
 Linux needs `libasound2-dev` (audio loads ALSA at run time; MIDI links the sequencer). Windows
 fetches Microsoft's Windows MIDI Services SDK package (pinned by its hash) at configure time for
