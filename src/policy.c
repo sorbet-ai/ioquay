@@ -11,14 +11,39 @@
 
 static int imax(int a, int b) { return a > b ? a : b; }
 
-void ioq_policy_device(ioq_policy* p, const char* id, int bus, int learned) {
+static void copy_id(char* to, const char* id) {
+    size_t n = strlen(id);
+    if (n >= sizeof(((ioq_policy*)0)->id)) n = sizeof(((ioq_policy*)0)->id) - 1;
+    memcpy(to, id, n);
+    to[n] = 0;
+}
+
+/* the kept entry of id, or NULL */
+static int* kept_of(ioq_policy* p, const char* id) {
+    for (int i = 0; i < p->kept_n; i++)
+        if (strcmp(p->kept[i].id, id) == 0) return &p->kept[i].learned;
+    return NULL;
+}
+
+void ioq_policy_device(ioq_policy* p, const char* id, int bus, int app_learned) {
     if (strcmp(id, p->id) != 0 || bus != p->bus) {
-        size_t n = strlen(id);
-        if (n >= sizeof(p->id)) n = sizeof(p->id) - 1;
-        memcpy(p->id, id, n);
-        p->id[n] = 0;
+        const int first = !p->id[0];
+        if (!first && p->bus == IOQ_BUS_BLUETOOTH) { /* the device left: what was learned on it, kept */
+            int* k = kept_of(p, p->id);
+            if (!k) {
+                if (p->kept_n == IOQ_POLICY_DEVICES) { /* full: the oldest goes */
+                    memmove(&p->kept[0], &p->kept[1], sizeof(p->kept[0]) * (IOQ_POLICY_DEVICES - 1));
+                    p->kept_n--;
+                }
+                copy_id(p->kept[p->kept_n].id, p->id);
+                k = &p->kept[p->kept_n++].learned;
+            }
+            *k = p->learned;
+        }
+        copy_id(p->id, id);
         p->bus = bus;
-        p->learned = bus == IOQ_BUS_BLUETOOTH ? learned : 0;
+        const int* k = kept_of(p, id);
+        p->learned = bus != IOQ_BUS_BLUETOOTH ? 0 : first ? app_learned : k ? *k : 0;
         p->tried = 0;
     }
     p->n = 0;

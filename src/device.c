@@ -825,9 +825,9 @@ typedef struct {
 } opening;
 
 /* the policy for the device about to open: the app's memory (cfg.learned) is for the first device
- * the stream opens; the same device again keeps what the policy learned, another one (a stream on
- * "" whose default moved) starts with nothing */
-static void policy_device(ioq_stream* s, const char* id, int bus) { ioq_policy_device(&s->pol, id, bus, s->pol.id[0] ? 0 : s->cfg.learned); }
+ * the stream opens; one it opened before (a stream on "" whose default moved away and back) takes
+ * what the policy learned on it, another one starts with nothing */
+static void policy_device(ioq_stream* s, const char* id, int bus) { ioq_policy_device(&s->pol, id, bus, s->cfg.learned); }
 
 #ifdef IOQ_TESTING
 /* a fake endpoint: a null device with a fake endpoint's description and the policy ("": no

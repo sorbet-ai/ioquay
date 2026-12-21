@@ -157,7 +157,24 @@ static void test_policy(void) {
     ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH, 0);
     check(ioq_policy_shared_only(&p), "policy: the same device keeps what it learned");
     ioq_policy_device(&p, "bt2", IOQ_BUS_BLUETOOTH, 960);
-    check(!ioq_policy_shared_only(&p) && ioq_policy_frames(&p, 128, 144, 480) == 960, "policy: another device takes what the app kept for it");
+    check(!ioq_policy_shared_only(&p) && ioq_policy_frames(&p, 128, 144, 480) == 480, "policy: another device starts with nothing (the app's memory is the first device's)");
+    ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH, 960);
+    check(ioq_policy_shared_only(&p), "policy: back on a device, what it learned there (A, B, A)");
+    {
+        char id[16];
+        for (int i = 0; i < IOQ_POLICY_DEVICES + 1; i++) {
+            snprintf(id, sizeof(id), "bt-%d", i);
+            ioq_policy_device(&p, id, IOQ_BUS_BLUETOOTH, 0);
+            p.learned = 960 + i;
+        }
+        ioq_policy_device(&p, "bt-1", IOQ_BUS_BLUETOOTH, 0);
+        const int recent = p.learned;
+        ioq_policy_device(&p, "bt", IOQ_BUS_BLUETOOTH, 0);
+        check(recent == 961 && p.learned == 0, "policy: the last IOQ_POLICY_DEVICES devices kept, the oldest gone");
+    }
+    memset(&p, 0, sizeof(p));
+    ioq_policy_device(&p, "bt2", IOQ_BUS_BLUETOOTH, 960);
+    check(!ioq_policy_shared_only(&p) && ioq_policy_frames(&p, 128, 144, 480) == 960, "policy: the first device takes what the app kept for it");
     check(ioq_exclusive_period(128, 144, 480, IOQ_BUS_BLUETOOTH, -1) == 480 && ioq_exclusive_period(0, 0, 0, IOQ_BUS_USB, 0) == 16,
           "policy: ioq_exclusive_period");
     /* IAudioClient3: the smallest min + k * fundamental at least the period asked */
@@ -594,6 +611,20 @@ static void test_fake_session(void) {
         char what[200];
         snprintf(what, sizeof(what), "policy: what it learned stays with its device (the new default's first step: %d to %d frames)", step_b, step_a);
         check(moved && step_b == 480 && step_a == 960, what);
+    }
+    /* and back: what it learned there (shared only), at once, no step again */
+    {
+        ne = ioq_events(0, ev, 512);
+        const uint32_t seq0 = ne > 0 ? ev[ne - 1].seq : 0;
+        ioq_test_default_output("fake-endpoint");
+        ioq_sleep_ms(300);
+        ioq_stream_status_get(s, &st);
+        int steps = 0;
+        ne = ioq_events(seq0, ev, 512);
+        for (int i = 0; i < ne; i++)
+            if (ev[i].stream == ioq_stream_number(s) && ev[i].type == IOQ_EV_POLICY) steps++;
+        check(strcmp(st.device_id, "fake-endpoint") == 0 && !st.exclusive && st.learned == -1 && st.excl_result == IOQ_EXCL_POLICY && steps == 0,
+              "policy: back on the first device (A, B, A), what it learned there: shared at once");
     }
     ioq_stream_close(s);
     ioq_test_default_output("fake-endpoint");

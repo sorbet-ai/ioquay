@@ -10,6 +10,8 @@
  *   (shared mode's own buffering: a period queued by the app and one in the mixer) shared mode plays
  *   as soon and through the mixer, so it plays shared, and says so. What it learned is reported per
  *   device for the app to keep, and passed back when a stream opens on it again (0: measure again).
+ *   A stream keeps what it learned per device (the last IOQ_POLICY_DEVICES), so one on the default
+ *   that moves away and back takes it up again.
  */
 #ifndef IOQ_POLICY_H
 #define IOQ_POLICY_H
@@ -18,6 +20,7 @@
 
 #define IOQ_POLICY_GLITCHES 2
 #define IOQ_POLICY_WINDOW_NS 30000000000ll /* 30 s */
+#define IOQ_POLICY_DEVICES 8
 
 #define IOQ_POLICY_NONE 0
 #define IOQ_POLICY_STEP_UP 1
@@ -29,11 +32,17 @@ typedef struct ioq_policy {
     int learned, ceiling, tried;
     int64_t t[IOQ_POLICY_GLITCHES];
     int n;
+    struct {
+        char id[256];
+        int learned;
+    } kept[IOQ_POLICY_DEVICES]; /* the Bluetooth devices left, what was learned on each */
+    int kept_n;
 } ioq_policy;
 
-/* A stream about to open on a device; learned: what an earlier stream learned on it (frames, -1
- * shared only, 0 nothing), taken when the device is another than the last stream's. */
-void ioq_policy_device(ioq_policy* p, const char* id, int bus, int learned);
+/* A stream about to open on a device. The first device takes app_learned (what an earlier stream
+ * learned on it: frames, -1 shared only, 0 nothing); the same device again keeps what was learned;
+ * another one takes what this policy learned on it before, else nothing. */
+void ioq_policy_device(ioq_policy* p, const char* id, int bus, int app_learned);
 /* The exclusive buffer to open with (frames): asked (0: the device's smallest), its smallest and
  * default periods. */
 int ioq_policy_frames(ioq_policy* p, int asked, int dev_min, int dev_default);

@@ -140,7 +140,8 @@ typedef struct ioq_stream_config {
                                  real time without it (state IOQ_STREAM_FAILED) until the stream is closed */
     int32_t learned;          /* the policy's memory for the device the stream opens first, from an earlier
                                  stream (status.learned): frames, -1 shared only, 0 nothing; another
-                                 device it moves to (a stream on "") starts with nothing */
+                                 device it moves to (a stream on "") starts with what this stream
+                                 learned on it before, else nothing */
     int32_t whole_buffers;    /* 1: a callback per device buffer (miniaudio's noFixedSizedCallback), 0 fixed periods */
     int32_t null_device;      /* 1: a null device (no sound, real timing: an app without a device), whatever the backend */
     int32_t paused;           /* 1: opened, not started: ioq_stream_start starts it (the app sets up what the
