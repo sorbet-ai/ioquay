@@ -454,9 +454,9 @@ static int os_enumerate(osdev* out, int max) {
     }
     const int nwinmm = k;
     /* MIDI 2.0: Windows MIDI Services' UMP-native endpoints. The WinMM ports the service makes
-     * for an endpoint carry the same notes: they get the endpoint's id as their link, so the app
-     * opens one of the two (the service's own association, by port number and name; never a
-     * guess from the names alone). */
+     * for an endpoint (one per group) carry its notes: they get the endpoint's id as their link, so
+     * the app opens the endpoint alone (the service's own association, by port number and name;
+     * never a guess from the names alone). */
     static ioq_wms_endpoint e[IOQ_MIDI_MAX];
     const int n2 = ioq_wms_enumerate(e, max - k);
     for (int i = 0; i < n2 && k < max; i++) {

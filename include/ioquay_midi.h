@@ -81,9 +81,11 @@ typedef struct ioq_midi_device {
     int32_t os_error;   /* the system's code of the last failure (MMRESULT, Windows MIDI Services' HRESULT,
                            OSStatus, ALSA's), 0 none */
     int32_t protocol;   /* 1: MIDI 1.0, 2: MIDI 2.0 UMP */
-    char link[256];     /* the physical device: two inputs with the same non-empty link are two views of one
-                           port (Windows: a MIDI 2.0 endpoint and the WinMM port Windows MIDI Services makes
-                           for it, by the service's own association; macOS: the source's entity). "": none */
+    char link[256];     /* the physical device: inputs with the same non-empty link are views of one device,
+                           and the MIDI 2.0 one (protocol 2), when there is one, carries what every other
+                           one does: open it alone (Windows: a MIDI 2.0 endpoint, all its groups, and the
+                           WinMM ports Windows MIDI Services makes for it, one per group, by the service's
+                           own association; macOS: the sources of one entity). "": none */
 } ioq_midi_device;
 
 /* One message that went to a sink (or would have: the monitor records them with no sink set too).

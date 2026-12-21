@@ -46,15 +46,18 @@ int main(int argc, char** argv) {
         fprintf(stderr, "no MIDI system: %s\n", ioq_error_name(r));
         return 1;
     }
-    /* The list first (opening refreshes it), one input per port: two entries with the same link are
-       two views of one port (a MIDI 2.0 endpoint and its MIDI 1.0 port): the first listed is kept. */
+    /* The list first (opening refreshes it), one input per device: entries with the same link are
+       views of one device, and its MIDI 2.0 entry, when it has one, carries every other's (a MIDI
+       2.0 endpoint and its MIDI 1.0 ports, one per group): that one is kept, else the first. */
     static ioq_midi_device list[IOQ_MIDI_MAX];
     int n = 0;
     for (int i = 0; i < ioq_midi_count() && n < IOQ_MIDI_MAX; i++) {
         if (ioq_midi_get(i, &list[n]) != IOQ_OK) continue;
-        int seen = 0;
-        for (int j = 0; j < n && list[n].link[0]; j++) seen |= strcmp(list[j].link, list[n].link) == 0;
-        if (!seen) n++;
+        int seen = -1;
+        for (int j = 0; j < n && list[n].link[0] && seen < 0; j++)
+            if (strcmp(list[j].link, list[n].link) == 0) seen = j;
+        if (seen < 0) n++;
+        else if (list[n].protocol == 2 && list[seen].protocol != 2) list[seen] = list[n];
     }
     for (int i = 0; i < n; i++) {
         r = ioq_midi_open(list[i].id);
