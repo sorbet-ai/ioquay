@@ -165,6 +165,9 @@ static void test_policy(void) {
     check(ioq_shared_period(128, 32, 128, 480) == 128, "shared period: the minimum when it is enough");
     check(ioq_shared_period(1000, 48, 48, 480) == 480, "shared period: the largest there is");
     check(ioq_shared_period(128, 0, 96, 480) == 96, "shared period: no fundamental, the minimum");
+    check(ioq_shared_period(INT32_MAX, 100, INT32_MAX - 50, INT32_MAX) == INT32_MAX - 50 && ioq_shared_period(2000000000, 1, 0, INT32_MAX) == 2000000000 &&
+              ioq_shared_period(1000, 48, 480, 96) == 480,
+          "shared period: near INT32_MAX, no overflow; a million steps at once; a max below the minimum");
     check(ioq_bus_from_text("BTHENUM|{2}.\\\\?\\bthenum#{0000110b-0000-1000-8000-00805f9b34fb}_localmfg&0002#7&1a2b3c4d&0&001122334455_c00000000#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\src") == IOQ_BUS_BLUETOOTH &&
           ioq_bus_from_text("|{2}.\\\\?\\bthhfenum#bthhfpaudio#8&2b8a0b4&0&97#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\singlelinewaveout") == IOQ_BUS_BLUETOOTH &&
           ioq_bus_from_text("BTHLEDevice|") == IOQ_BUS_BLUETOOTH &&
@@ -258,8 +261,21 @@ static void test_uninitialised(void) {
           "before ioq_init: IOQ_ERR_NOT_INITIALISED, no devices");
 }
 
+/* the service thread's passes in ms */
+static uint32_t passes_in(int ms) {
+    const uint32_t p0 = ioq_test_service_passes();
+    ioq_sleep_ms(ms);
+    return ioq_test_service_passes() - p0;
+}
+
 static void test_null_session(void) {
     check(ioq_init(IOQ_BACKEND_NULL) == IOQ_OK && ioq_backend() == IOQ_BACKEND_NULL, "null: init");
+    {
+        char what[160];
+        const uint32_t idle = passes_in(300);
+        snprintf(what, sizeof(what), "service: asleep while no stream runs (%u passes in 300 ms)", idle);
+        check(idle <= 2, what);
+    }
     check(ioq_enumerate() > 0 && ioq_device_count(0) >= 1 && ioq_device_count(1) >= 1, "null: its devices are listed");
     ioq_device d;
     check(ioq_device_get(0, 0, &d) == IOQ_OK && d.name[0] && d.id[0] && !d.capture, "null: an output's name and id");
@@ -278,6 +294,12 @@ static void test_null_session(void) {
     ioq_stream_status_get(s, &st);
     check(st.callbacks >= 10 && p->post_calls >= 10, "null: its callbacks come in real time");
     check(p->mismatch == 0, "null: the post hook gets fn's samples bit for bit");
+    {
+        char what[160];
+        const uint32_t busy = passes_in(100);
+        snprintf(what, sizeof(what), "service: awake for a running stream's upkeep (every 5 ms: %u passes in 100 ms)", busy);
+        check(busy >= 4, what); /* (Windows without a 1 ms timer: 15.6 ms) */
+    }
     check(st.glitches == 0, "null: no glitches counted from the null backend's timing");
     ioq_event ev[64];
     const int ne = ioq_events(0, ev, 64);
@@ -543,15 +565,33 @@ static void test_fake_session(void) {
     ioq_stream_status_get(s, &st);
     check(st.excl_result == IOQ_EXCL_POLICY && st.note == IOQ_NOTE_BT_SHARED && st.tried == 960 && st.period == 480,
           "fake: and says why (shared at the default period)");
-    ioq_event ev[512];
-    const int ne = ioq_events(0, ev, 512);
+    static ioq_event ev[512];
+    int ne = ioq_events(0, ev, 512);
     int pol = 0, re = 0;
     for (int i = 0; i < ne; i++) {
         if (ev[i].type == IOQ_EV_POLICY && ev[i].a == -1 && ev[i].b == 960) pol = 1;
         if (ev[i].type == IOQ_EV_REOPEN && ev[i].a == 2) re = 1;
     }
     check(pol && re, "fake: the policy's step and the reopen are in the event log");
+    /* the default moves to another Bluetooth device: it starts with nothing learned (exclusive at
+       its default period, 480, its first step from there), neither this one's shared-only nor the
+       app's 960 */
+    ioq_test_default_output("fake-bt2");
+    ioq_sleep_ms(300);
+    {
+        int moved = 0, step_a = 0, step_b = 0;
+        ne = ioq_events(0, ev, 512);
+        for (int i = 0; i < ne && !step_b; i++) {
+            if (ev[i].stream != ioq_stream_number(s)) continue;
+            if (ev[i].type == IOQ_EV_REOPEN && ev[i].a == 4) moved = 1;
+            if (moved && ev[i].type == IOQ_EV_POLICY) step_a = ev[i].a, step_b = ev[i].b;
+        }
+        char what[200];
+        snprintf(what, sizeof(what), "policy: what it learned stays with its device (the new default's first step: %d to %d frames)", step_b, step_a);
+        check(moved && step_b == 480 && step_a == 960, what);
+    }
     ioq_stream_close(s);
+    ioq_test_default_output("fake-endpoint");
 
     /* a USB endpoint on the same grid: the buffer asked, glitches counted, no step */
     t.bus = IOQ_BUS_USB;
@@ -596,6 +636,58 @@ static void test_fake_session(void) {
     ioq_sleep_ms(100);
     ioq_stream_status_get(s, &st);
     check(st.session == session1 && strcmp(st.device_id, "fake-second") == 0, "default: the same default again: nothing reopens");
+    ioq_stream_close(s);
+    ioq_test_default_output("fake-endpoint");
+
+    /* keep_running on "": its device fails and does not open again (no default output): FAILED on
+       no device, nothing reopened; a default comes: it opens there, once */
+    c = out_config(256, 0);
+    c.keep_running = 1;
+    s = ioq_test_stream_open(&c, &cb, &t);
+    ioq_sleep_ms(50);
+    ioq_test_default_output("");
+    ioq_test_stream_fail(s, 0);
+    ioq_sleep_ms(100);
+    ioq_stream_status_get(s, &st);
+    {
+        const int n = ioq_events(0, ev, 512);
+        int reopens = 0;
+        for (int i = 0; i < n; i++) reopens += ev[i].stream == ioq_stream_number(s) && ev[i].type == IOQ_EV_REOPEN;
+        check(st.state == IOQ_STREAM_FAILED && st.error == IOQ_ERR_LOST && !st.device_id[0] && !st.device_name[0] && st.bus == IOQ_BUS_UNKNOWN &&
+                  st.recoveries == 0 && reopens == 0 && st.rate == 48000,
+              "default: a failed reopen: FAILED on no device (\"\", the null device's timing), no reopen counted or logged");
+    }
+    ioq_test_default_output("fake-second");
+    ioq_sleep_ms(100);
+    ioq_stream_status_get(s, &st);
+    {
+        const int n = ioq_events(0, ev, 512);
+        int moved = 0;
+        for (int i = 0; i < n; i++) moved += ev[i].stream == ioq_stream_number(s) && ev[i].type == IOQ_EV_REOPEN && ev[i].a == 4;
+        check(st.state == IOQ_STREAM_RUNNING && strcmp(st.device_id, "fake-second") == 0 && st.recoveries == 1 && moved == 1,
+              "default: then a default comes: opened there (IOQ_EV_REOPEN a 4, one recovery)");
+    }
+    ioq_stream_close(s);
+
+    /* without keep_running: a stream on "" that did not open, or was lost, opens on the next default */
+    c.keep_running = 0;
+    ioq_test_default_output("");
+    s = ioq_test_stream_open(&c, &cb, &t);
+    ioq_stream_status_get(s, &st);
+    const int none = st.state == IOQ_STREAM_FAILED && st.error == IOQ_ERR_NOT_FOUND;
+    ioq_test_default_output("fake-endpoint");
+    ioq_sleep_ms(50);
+    ioq_stream_status_get(s, &st);
+    const int came = st.state == IOQ_STREAM_RUNNING && strcmp(st.device_id, "fake-endpoint") == 0;
+    ioq_test_stream_fail(s, 0);
+    ioq_sleep_ms(50);
+    ioq_stream_status_get(s, &st);
+    const int lost = st.state == IOQ_STREAM_LOST && strcmp(st.device_id, "fake-endpoint") == 0;
+    ioq_test_default_output("fake-second");
+    ioq_sleep_ms(50);
+    ioq_stream_status_get(s, &st);
+    check(none && came && lost && st.state == IOQ_STREAM_RUNNING && strcmp(st.device_id, "fake-second") == 0,
+          "default: without keep_running, a stream on \"\" that did not open, then one that was lost, opens on the next default");
     ioq_stream_close(s);
     ioq_test_default_output("fake-endpoint");
 

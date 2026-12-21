@@ -6,9 +6,11 @@
  * Threads:
  *   service thread (this file)  owns the miniaudio contexts and every device: opens and closes
  *       streams for the callers (who wait), enumerates, notices stalls and lost devices, reopens a
- *       stream after a glitch storm or a policy step, polls an exclusive output's system volume,
- *       drains the callbacks' event queues into the event log. COM (multithreaded) lives here;
- *       MMCSS "Pro Audio" at normal priority (Windows).
+ *       stream after a glitch storm, a policy step or a failure and follows the default device,
+ *       drains the callbacks' event queues into the event log: every 5 ms while a stream runs, else
+ *       only when woken (a request, the system's device watch). COM (multithreaded) lives here;
+ *       MMCSS "Pro Audio" at normal priority (Windows). An exclusive output's system volume comes
+ *       from the endpoint's own notifications (platform.c), not from this thread.
  *   device threads              each stream's callback: the caller's fn, then this library's last
  *       stages (the exclusive volume, the fade), the post hook, the glitch accounting. They never
  *       lock, allocate or log: atomics and lock-free queues only, and the one system call they make
@@ -16,13 +18,16 @@
  * Real time (Windows): miniaudio's device threads run at THREAD_PRIORITY_TIME_CRITICAL (the
  * context's threadPriority) and register with MMCSS "Pro Audio" (wasapi.usage); the first callback
  * on each thread raises that task to AVRT_PRIORITY_CRITICAL. timeBeginPeriod(1) is held while a
- * stream is open; the process opts out of power throttling. Exclusive mode is event driven with one
+ * stream has a device open (its own or a null one: miniaudio's null device sleeps 10 ms at a time,
+ * which the 1 ms timer keeps close to 10 ms); the process opts out of power throttling. Exclusive mode is event driven with one
  * device period per buffer (WASAPI double-buffers it). macOS: Core Audio's HAL IO thread is real
  * time already.
  *
  * The test build (IOQ_TESTING: the ioquay_testing_* targets) adds what tests drive, ioquay_test.h:
  * fake endpoints, a test volume, late buffers and a known input on null devices. Its parts here are
- * the #ifdef IOQ_TESTING blocks; the library an app ships has none of them.
+ * the #ifdef IOQ_TESTING blocks; the library an app ships has none of them. None is in the device
+ * threads' code: the test build wraps a null device's callback (test_capture_cb, test_playback_cb)
+ * around the shipped one, so the callbacks tested are the callbacks shipped.
  */
 #include "ioquay.h"
 #include "ioquay_midi.h"
@@ -94,7 +99,7 @@ struct ioq_stream {
     int dev_open, on_null; /* on_null: the device failed, the null backend's device runs the callback (keep_running) */
     int started;           /* the device runs (a stream opened paused waits for ioq_stream_start) */
     ioq_policy pol;
-    void* evol;    /* an exclusive output's endpoint volume */
+    void* evol;    /* an exclusive output's endpoint volume: it keeps vol_bits at the system volume */
     void* wclock;  /* the output's IAudioClock */
     uint32_t wd_count;
     int64_t wd_us, stall_us;
@@ -106,7 +111,7 @@ struct ioq_stream {
     /* shared with the device thread */
     volatile uint32_t closing, lost_evt, want_reopen, measure;
     volatile uint32_t callbacks, glitches, late, slow, stalls, failures, recoveries, discont;
-    volatile uint32_t vol_bits;   /* float: the volume the callback applies */
+    volatile uint32_t vol_bits;   /* float: the volume the callback applies (an exclusive output's: evol's) */
     volatile uint32_t tid, rt;
     volatile uint32_t learned_pub, note_pub, tried_pub; /* the policy, as the device thread left it */
     volatile uint32_t ahead_bits; /* float */
@@ -147,12 +152,13 @@ static struct {
     ioq_thread thread;
     volatile uint32_t quit, ready; /* ready: 1 running, 2 the audio system did not start */
 
-    /* a request for the service thread: wake when there is one (or quit), done when it ran (and
-       once when the thread is ready) */
+    /* a request for the service thread: wake when there is one (or quit, or the system's devices
+       changed), done when it ran (and once when the thread is ready) */
     void (*req_fn)(void*);
     void* req_arg;
     volatile uint32_t req_pending;
     void *wake, *done;
+    volatile uint32_t passes; /* the service thread's passes (ioq_test_service_passes) */
 
     ioq_stream* streams[IOQ_MAX_STREAMS];
     int next_number;
@@ -164,7 +170,6 @@ static struct {
     ioq_event evlog[IOQ_EVLOG];
     uint32_t ev_seq, ev_lost;
     uint32_t ev_first; /* the first number this init logs (the numbering carries over a re-init, the log does not) */
-    int64_t ev_last_t;
 
     /* the system's changes (platform.h's watch): the default output's, the default input's, the
        devices'; what the service thread followed, what the app was told (ioq_default_changed,
@@ -186,6 +191,9 @@ static struct {
 /* the published lists, statuses and the event log; one caller's request at a time (static: they
    outlive G's resets) */
 static ioq_lock g_lock = IOQ_LOCK_INIT, g_call = IOQ_LOCK_INIT;
+/* G.wake and G.done, made at the first init and kept for the process: a system watch's call still
+   on its way after a shutdown sets a signal that is there */
+static void *g_wake, *g_done;
 
 /* ======================================================================== the service thread's work */
 
@@ -210,8 +218,6 @@ static int64_t ev_time(uint32_t t32) {
 
 static void log_event(ioq_stream* s, int32_t type, int64_t t_us, int32_t a, int32_t b, int32_t c) {
     ioq_p_lock(&g_lock);
-    if (t_us < G.ev_last_t) t_us = G.ev_last_t; /* the queues are drained one after the other: keep the log in order */
-    G.ev_last_t = t_us;
     ioq_event* e = &G.evlog[G.ev_seq % IOQ_EVLOG];
     memset(e, 0, sizeof(*e));
     e->seq = ++G.ev_seq;
@@ -255,9 +261,9 @@ static void rt_once(ioq_stream* s, ma_device* d) {
 /* ioq_test_late_buffers (a null device's thread, before a callback): every every_n-th buffer late.
  * A callback that follows the one before within IOQ_BURST_US is inside the same buffer (as the burst
  * timing counts it): only a buffer's first callback sleeps, before its time is taken. */
-static void test_late_buffer(ioq_stream* s, ma_device* d) {
+static void test_late_buffer(ioq_stream* s) {
     const uint32_t us = ioq_ld(&G.late_us), every = ioq_ld(&G.late_every);
-    if (!us || !every || d->pContext->backend != ma_backend_null) return;
+    if (!us || !every) return;
     if (!s->cfg.capture && !ioq_ld(&G.late_out)) return;
     if (s->tm.have && ioq_now_us32() - s->tm.end_us <= IOQ_BURST_US) return;
     if (++s->late_n % every) return;
@@ -324,10 +330,10 @@ static void fake_grid(ioq_stream* s, uint32_t n) {
 }
 
 /* ioq_test_input: a known sine as a null input (its device gives silence); else x */
-static float* test_input(ioq_stream* s, ma_device* d, float* x, ma_uint32 n) {
+static const void* test_input(ioq_stream* s, ma_device* d, const void* x, ma_uint32 n) {
     const float hz = ioq_ldf(&G.tin_hz_bits);
     const int ch = (int)d->capture.channels;
-    if (!x || hz <= 0 || d->pContext->backend != ma_backend_null || !s->scratch || n * (uint32_t)ch > IOQ_SCRATCH * 2) return x;
+    if (!x || hz <= 0 || !s->scratch || n * (uint32_t)ch > IOQ_SCRATCH * 2) return x;
     const float a = ioq_ldf(&G.tin_amp_bits);
     const double step = 2.0 * 3.14159265358979323846 * hz / (double)d->sampleRate;
     for (ma_uint32 i = 0; i < n; i++) {
@@ -344,12 +350,7 @@ static float* test_input(ioq_stream* s, ma_device* d, float* x, ma_uint32 n) {
 static void account(ioq_stream* s, ma_device* d, uint32_t n, int64_t t0_ns) {
     const uint32_t now32 = (uint32_t)(t0_ns / 1000);
     const uint32_t gap = ioq_timing_cb(&s->tm, n, now32);
-    if (d->pContext->backend == ma_backend_null) {
-#ifdef IOQ_TESTING
-        if (s->test.fake && !s->on_null) fake_grid(s, n);
-#endif
-        return; /* (the null backend's timing is the test machine's: no glitches counted from it) */
-    }
+    if (d->pContext->backend == ma_backend_null) return; /* (the null backend's timing is the test machine's: no glitches counted from it) */
     const double period_us = s->rate > 0 ? 1e6 * s->period / s->rate : 0;
     if (period_us <= 0) return;
     if (gap && s->tm.bursts > 1 && gap > 1.5 * period_us + 1000)
@@ -395,15 +396,9 @@ static void play_time_hook(struct ma_device* dv, uint32_t n, uint64_t t) {
 static void capture_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     (void)out;
     ioq_stream* s = (ioq_stream*)d->pUserData;
-#ifdef IOQ_TESTING
-    test_late_buffer(s, d);
-#endif
     const int64_t t0 = ioq_clock_ns();
     rt_once(s, d);
     float* x = (float*)in;
-#ifdef IOQ_TESTING
-    x = test_input(s, d, x, n);
-#endif
     const int ch = (int)d->capture.channels;
     ioq_block b;
     memset(&b, 0, sizeof(b));
@@ -473,9 +468,6 @@ static void last_stages(ioq_stream* s, float* o, ma_uint32 n, int ch) {
 static void playback_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     (void)in;
     ioq_stream* s = (ioq_stream*)d->pUserData;
-#ifdef IOQ_TESTING
-    test_late_buffer(s, d);
-#endif
     const int64_t t0 = ioq_clock_ns();
     rt_once(s, d);
     const int ch = (int)d->playback.channels;
@@ -497,6 +489,23 @@ static void playback_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
     ioq_inc(&s->callbacks);
     account(s, d, n, t0);
 }
+
+#ifdef IOQ_TESTING
+/* a null device's callbacks in the test build: what tests drive, around the shipped callbacks (a
+ * late buffer before, the test sine as the input, the fake endpoint's schedule after) */
+static void test_capture_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
+    ioq_stream* s = (ioq_stream*)d->pUserData;
+    test_late_buffer(s);
+    capture_cb(d, out, test_input(s, d, in, n), n);
+}
+
+static void test_playback_cb(ma_device* d, void* out, const void* in, ma_uint32 n) {
+    ioq_stream* s = (ioq_stream*)d->pUserData;
+    test_late_buffer(s);
+    playback_cb(d, out, in, n);
+    if (s->test.fake && !s->on_null) fake_grid(s, n);
+}
+#endif
 
 static void notify_cb(const ma_device_notification* nt) {
     ioq_stream* s = (ioq_stream*)nt->pDevice->pUserData;
@@ -719,11 +728,12 @@ static void device_latency(ma_device* d, int capture, int32_t* period, int32_t* 
 
 /* ======================================================================== streams */
 
+/* timeBeginPeriod(1) while a stream has a device open, its own or a null one (see the top) */
 static void timer_follow(void) {
     if (G.backend != IOQ_BACKEND_SYSTEM) return;
     int any = 0;
     for (int i = 0; i < IOQ_MAX_STREAMS; i++)
-        if (G.streams[i] && G.streams[i]->dev_open && !G.streams[i]->on_null) any = 1;
+        if (G.streams[i] && G.streams[i]->dev_open) any = 1;
     ioq_st(&G.timer_1ms, (uint32_t)ioq_p_timer_1ms(any));
 }
 
@@ -753,6 +763,9 @@ static ma_result init_device(ioq_stream* s, ma_context* ctx, const ma_device_id*
     c.noPreSilencedOutputBuffer = MA_TRUE;
     c.noClip = MA_TRUE;
     c.dataCallback = capture ? capture_cb : playback_cb;
+#ifdef IOQ_TESTING
+    if (ctx->backend == ma_backend_null) c.dataCallback = capture ? test_capture_cb : test_playback_cb;
+#endif
     c.notificationCallback = notify_cb;
     c.pUserData = s;
     c.wasapi.usage = ma_wasapi_usage_pro_audio;
@@ -810,17 +823,27 @@ typedef struct {
     int32_t bus, dmin, ddef, excl_result, err;
 } opening;
 
+/* the policy for the device about to open: the app's memory (cfg.learned) is for the first device
+ * the stream opens; the same device again keeps what the policy learned, another one (a stream on
+ * "" whose default moved) starts with nothing */
+static void policy_device(ioq_stream* s, const char* id, int bus) { ioq_policy_device(&s->pol, id, bus, s->pol.id[0] ? 0 : s->cfg.learned); }
+
 #ifdef IOQ_TESTING
-/* a fake endpoint: a null device with a fake endpoint's description and the policy */
+/* a fake endpoint: a null device with a fake endpoint's description and the policy ("": no
+ * default output, nothing opens) */
 static ma_result open_fake(ioq_stream* s, opening* o) {
     ioq_device fd;
     fake_endpoint(s, &fd);
+    if (!fd.id[0]) {
+        o->err = IOQ_ERR_NOT_FOUND;
+        return MA_DOES_NOT_EXIST;
+    }
     ioq_p_copy(o->id, fd.id, sizeof(o->id));
     ioq_p_copy(o->name, fd.name, sizeof(o->name));
     o->bus = fd.bus;
     o->dmin = fd.period_min;
     o->ddef = fd.period_default;
-    ioq_policy_device(&s->pol, o->id, o->bus, s->cfg.learned);
+    policy_device(s, o->id, o->bus);
     const int f = ioq_policy_frames(&s->pol, s->cfg.period, o->dmin, o->ddef);
     s->exclusive = s->cfg.exclusive && !ioq_policy_shared_only(&s->pol);
     if (s->cfg.exclusive && !s->exclusive) o->excl_result = IOQ_EXCL_POLICY;
@@ -871,7 +894,7 @@ static ma_result open_system(ioq_stream* s, opening* o) {
         char k[256];
         int32_t vid, usb_pid;
         id_text(&id, info.name, k);
-        ioq_policy_device(&s->pol, k, bus_of(&id, info.name, capture, &vid, &usb_pid), s->cfg.learned);
+        policy_device(s, k, bus_of(&id, info.name, capture, &vid, &usb_pid));
         if (ioq_policy_shared_only(&s->pol)) {
             o->excl_result = IOQ_EXCL_POLICY;
             want_excl = 0;
@@ -881,7 +904,7 @@ static ma_result open_system(ioq_stream* s, opening* o) {
     if (want_excl && !capture) {
         /* exclusive bypasses the Windows mixer and its volume: the callback applies the volume, so
            an output whose volume cannot be read plays shared */
-        s->evol = ioq_p_endpoint_volume_open(pid ? pid->wasapi : NULL);
+        s->evol = ioq_p_endpoint_volume_open(pid ? pid->wasapi : NULL, &s->vol_bits);
         if (!s->evol) {
             o->excl_result = IOQ_EXCL_NO_VOLUME;
             want_excl = 0;
@@ -951,16 +974,14 @@ static void begin_session(ioq_stream* s) {
     ioq_st(&s->want_reopen, 0); /* (a reopen asked of the device before is done: this is a new one) */
     ioq_st(&s->learned_pub, (uint32_t)s->pol.learned);
     ioq_st(&s->tried_pub, (uint32_t)s->pol.tried);
-    float v = 1.0f;
-    if (s->evol) {
-        const float rv = ioq_p_endpoint_volume_read(s->evol);
-        v = rv < 0 ? 0.0f : rv; /* (unreadable: silent rather than loud, as service_stream) */
-    }
+    if (!s->evol) { /* (an exclusive output's: its endpoint keeps it) */
+        float v = 1.0f;
 #ifdef IOQ_TESTING
-    if (!s->on_null && !capture && s->dev.pContext->backend == ma_backend_null && s->test.volume_on) v = s->test.volume;
+        if (!s->on_null && !capture && s->dev.pContext->backend == ma_backend_null && s->test.volume_on) v = s->test.volume;
 #endif
-    ioq_stf(&s->vol_bits, v);
-    s->vol_cur = v; /* the first block starts at the volume */
+        ioq_stf(&s->vol_bits, v);
+    }
+    s->vol_cur = ioq_ldf(&s->vol_bits); /* the first block starts at the volume */
 }
 
 /* a device opened (service thread): what it took, published */
@@ -1002,13 +1023,21 @@ static void opened(ioq_stream* s, const opening* o) {
     log_event(s, IOQ_EV_OPEN, ioq_clock_us(), buffer, s->exclusive, s->rate);
 }
 
+/* an open that failed (service thread): the status says why, and that nothing opened */
 static void open_failed(ioq_stream* s, int32_t err, int32_t os_result, int32_t excl_result) {
     drop_handles(s);
     ioq_p_lock(&g_lock);
-    s->st.state = IOQ_STREAM_FAILED;
-    s->st.error = err;
-    s->st.os_result = os_result;
-    s->st.excl_result = excl_result;
+    ioq_stream_status* st = &s->st;
+    st->state = IOQ_STREAM_FAILED;
+    st->error = err;
+    st->os_result = os_result;
+    st->excl_result = excl_result;
+    st->device_id[0] = st->device_name[0] = 0;
+    st->rate = st->channels = st->bits = st->exclusive = st->period = st->buffer = 0;
+    st->stream_latency = st->stream_latency_us = st->period_min = st->period_default = 0;
+    st->bus = IOQ_BUS_UNKNOWN;
+    st->note = IOQ_NOTE_NONE;
+    st->clock = 0;
     ioq_p_unlock(&g_lock);
     log_event(s, IOQ_EV_FAILED, ioq_clock_us(), os_result, err, 0);
 }
@@ -1136,6 +1165,22 @@ static void do_close(void* arg) {
     free(s);
 }
 
+/* the stream opened again by itself (service thread), why: RE_*. Its device closed, then opened on
+ * what its config names now; when it opened: counted (recoveries) and logged after the open
+ * (IOQ_EV_REOPEN, b: what the policy learned); else the failure is logged (open_failed), and
+ * keep_running's null device runs the callback. */
+static void reopen(ioq_stream* s, int why) {
+    close_device(s);
+    ioq_st(&s->want_reopen, 0);
+    open_device(s);
+    if (s->dev_open) {
+        ioq_inc(&s->recoveries);
+        log_event(s, IOQ_EV_REOPEN, ioq_clock_us(), why, s->pol.learned, 0);
+    } else if (s->cfg.keep_running) {
+        open_null(s);
+    }
+}
+
 /* one stream's upkeep (service thread) */
 static void service_stream(ioq_stream* s) {
     drain(s);
@@ -1157,21 +1202,16 @@ static void service_stream(ioq_stream* s) {
     if (lost && !s->on_null) {
         ioq_inc(&s->failures);
         log_event(s, IOQ_EV_FAILED, now, 0, IOQ_ERR_LOST, 0);
-        close_device(s);
         if (s->cfg.keep_running) {
             /* once more on the system (a format change, the default moved), else without a device */
-            open_device(s);
-            if (s->dev_open) {
-                ioq_inc(&s->recoveries);
-                log_event(s, IOQ_EV_REOPEN, ioq_clock_us(), RE_BACK, 0, 0);
-                return;
-            }
-            open_null(s);
+            reopen(s, RE_BACK);
+            if (s->dev_open && !s->on_null) return;
             ioq_p_lock(&g_lock);
             s->st.state = IOQ_STREAM_FAILED;
             s->st.error = IOQ_ERR_LOST;
             ioq_p_unlock(&g_lock);
         } else {
+            close_device(s);
             ioq_p_lock(&g_lock);
             s->st.state = IOQ_STREAM_LOST;
             s->st.error = IOQ_ERR_LOST;
@@ -1179,20 +1219,7 @@ static void service_stream(ioq_stream* s) {
         }
         return;
     }
-    if (re && !s->on_null) {
-        close_device(s);
-        ioq_st(&s->want_reopen, 0);
-        ioq_inc(&s->recoveries);
-        s->cfg.learned = s->pol.learned; /* (a policy step: the buffer it learned) */
-        log_event(s, IOQ_EV_REOPEN, ioq_clock_us(), (int32_t)re, s->pol.learned, 0);
-        open_device(s);
-        if (!s->dev_open && s->cfg.keep_running) open_null(s);
-        return;
-    }
-    if (s->evol && s->exclusive) {
-        const float v = ioq_p_endpoint_volume_read(s->evol);
-        ioq_stf(&s->vol_bits, v < 0 ? 0.0f : v); /* (unreadable now: silent rather than loud) */
-    }
+    if (re && !s->on_null) reopen(s, (int)re);
 }
 
 /* the text id of the device a stream on "" would open now ("": none is listed) */
@@ -1211,20 +1238,17 @@ static void default_now(const ioq_stream* s, char* out) {
 }
 
 /* a stream on "" when the system's default of its kind changed (service thread): opened again on
- * the new default when it is another device (a keep_running stream without a device tries it too) */
+ * the new default when it is another device; a stream not on a device (it failed, was lost, or runs
+ * keep_running's null device) tries it too */
 static void follow_default(ioq_stream* s) {
-    if (s->cfg.device[0] || s->cfg.null_device || !s->dev_open) return;
+    if (s->cfg.device[0] || s->cfg.null_device) return;
     char now[256];
     default_now(s, now);
     if (!now[0]) return;
     ioq_p_lock(&g_lock);
-    const int same = !s->on_null && strcmp(now, s->st.device_id) == 0;
+    const int same = s->dev_open && !s->on_null && strcmp(now, s->st.device_id) == 0;
     ioq_p_unlock(&g_lock);
-    if (same) return;
-    close_device(s);
-    open_device(s);
-    if (!s->dev_open && s->cfg.keep_running) open_null(s);
-    log_event(s, IOQ_EV_REOPEN, ioq_clock_us(), RE_DEFAULT, 0, 0);
+    if (!same) reopen(s, RE_DEFAULT);
 }
 
 static void follow_defaults(void) {
@@ -1263,20 +1287,27 @@ static void service_main(void* arg) {
     }
     ma_backend nb[1] = {ma_backend_null};
     G.ctx_null_ok = ma_context_init(nb, 1, &cc, &G.ctx_null) == MA_SUCCESS;
-    if (G.backend == IOQ_BACKEND_SYSTEM) G.watch = ioq_p_default_watch_start(G.watch_gens);
+    if (G.backend == IOQ_BACKEND_SYSTEM) G.watch = ioq_p_default_watch_start(G.watch_gens, G.wake);
     do_enumerate(NULL);
     ioq_st(&G.ready, 1);
     ioq_p_signal_set(G.done);
     while (!ioq_ld(&G.quit)) {
+        ioq_inc(&G.passes);
         if (ioq_ld(&G.req_pending)) {
             ioq_st(&G.req_pending, 0);
             G.req_fn(G.req_arg);
             ioq_p_signal_set(G.done);
         }
         follow_defaults();
-        for (int i = 0; i < IOQ_MAX_STREAMS; i++)
-            if (G.streams[i]) service_stream(G.streams[i]);
-        ioq_p_signal_wait(G.wake, 5); /* (the streams' upkeep every 5 ms, a request at once) */
+        int running = 0;
+        for (int i = 0; i < IOQ_MAX_STREAMS; i++) {
+            ioq_stream* s = G.streams[i];
+            if (!s) continue;
+            service_stream(s);
+            running |= s->dev_open && s->started;
+        }
+        /* a running stream's upkeep every 5 ms; else asleep until a request or the system's watch */
+        ioq_p_signal_wait(G.wake, running ? 5 : -1);
     }
     for (int i = 0; i < IOQ_MAX_STREAMS; i++)
         if (G.streams[i]) do_close(G.streams[i]);
@@ -1333,14 +1364,17 @@ IOQ_API int32_t ioq_init(int32_t backend) {
 #ifdef IOQ_TESTING
     ioq_p_copy(G.test_default, IOQ_FAKE_ID, sizeof(G.test_default));
 #endif
-    G.wake = ioq_p_signal_new();
-    G.done = ioq_p_signal_new();
-    if (G.wake && G.done) G.thread = ioq_p_thread_start(service_main, NULL);
+    if (!g_wake) g_wake = ioq_p_signal_new();
+    if (!g_done) g_done = ioq_p_signal_new();
+    G.wake = g_wake;
+    G.done = g_done;
+    if (G.wake && G.done) {
+        ioq_p_signal_wait(G.wake, 0); /* (a set left over from before) */
+        G.thread = ioq_p_thread_start(service_main, NULL);
+    }
     if (G.thread) ioq_p_signal_wait(G.done, -1); /* ready, or failed */
     if (!G.thread || ioq_ld(&G.ready) != 1) {
         ioq_p_thread_join(G.thread); /* (it has returned) */
-        ioq_p_signal_free(G.wake);
-        ioq_p_signal_free(G.done);
         memset(&G, 0, sizeof(G));
         return IOQ_ERR_NO_CONTEXT;
     }
@@ -1353,8 +1387,6 @@ IOQ_API void ioq_shutdown(void) {
     ioq_st(&G.quit, 1);
     ioq_p_signal_set(G.wake);
     ioq_p_thread_join(G.thread);
-    ioq_p_signal_free(G.wake);
-    ioq_p_signal_free(G.done);
     G_kept.ev_seq = G.ev_seq;
     G_kept.ev_lost = G.ev_lost;
     G_kept.devices_gen = G.devices_gen;
@@ -1621,6 +1653,8 @@ IOQ_API void ioq_test_default_output(const char* id) {
     if (!G.inited || !id) return;
     run_on_service(do_test_default, (void*)id);
 }
+
+IOQ_API uint32_t ioq_test_service_passes(void) { return G.inited ? ioq_ld(&G.passes) : 0; }
 
 IOQ_API void ioq_test_input(float hz, float amplitude) {
     ioq_stf(&G.tin_amp_bits, amplitude);

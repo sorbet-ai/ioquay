@@ -35,11 +35,11 @@ void ioq_p_thread_join(ioq_thread t);
 uint32_t ioq_p_thread_id(void);
 
 /* A signal between two threads (auto-reset): wait returns once it is set, clearing it, or after ms
- * (ms < 0: no limit). new: NULL on failure. */
+ * (ms < 0: no limit). new: NULL on failure. A signal is kept for the process (never freed: a
+ * system's callback may still set it after its user is done). */
 void* ioq_p_signal_new(void);
 void ioq_p_signal_set(void* s);
 void ioq_p_signal_wait(void* s, int ms);
-void ioq_p_signal_free(void* s);
 
 /* a device's own timestamp on ioq_clock_us: Windows, a QPC position in 100 ns units; macOS, a host
  * time in mach ticks; ALSA, ns */
@@ -92,19 +92,20 @@ void ioq_p_wasapi_clock_close(void* clock);
  * default); -1 unknown */
 int ioq_p_output_sessions_active(const char* endpoint_id_utf8);
 
-/* Windows: an output endpoint's volume, for an exclusive stream (wide id, NULL or "": the default).
- * read: the linear gain the app applies for the stream to sound as a shared one at the same volume:
- * 1 for what the device applies itself, 0 muted; -1 unreadable. */
-void* ioq_p_endpoint_volume_open(const void* wasapi_id);
-float ioq_p_endpoint_volume_read(void* h);
+/* Windows: an output endpoint's volume, for an exclusive stream (wide id, NULL or "": the default):
+ * the linear gain the app applies for the stream to sound as a shared one at the same volume (1 for
+ * what the device applies itself, 0 muted), stored into *gain (float bits) at open and at every
+ * change the endpoint notifies (on the audio service's thread; unreadable then: 0) until closed.
+ * NULL when it cannot be read (or elsewhere). After close returns, nothing is stored. */
+void* ioq_p_endpoint_volume_open(const void* wasapi_id, volatile uint32_t* gain);
 void ioq_p_endpoint_volume_close(void* h);
 /* the gain a shared stream gets from the mixer at this endpoint setting */
 float ioq_p_endpoint_gain(float level_db, float scalar, int muted, int hw_volume, int hw_mute);
 
 /* The system's devices: a watch (Windows IMMNotificationClient, Core Audio's property listeners)
  * that counts in gens[0] the default output's changes, in gens[1] the default input's, in gens[2]
- * the devices that came or went (Linux: none). */
-void* ioq_p_default_watch_start(volatile uint32_t* gens);
+ * the devices that came or went, and sets the signal wake at each (Linux: none, NULL). */
+void* ioq_p_default_watch_start(volatile uint32_t* gens, void* wake);
 void ioq_p_default_watch_stop(void* w);
 
 /* macOS: AVAuthorizationStatus for audio (0..3), -1 elsewhere; the prompt */

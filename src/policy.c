@@ -56,10 +56,12 @@ int ioq_policy_note(const ioq_policy* p, int exclusive_wanted) {
 }
 
 IOQ_API int32_t ioq_shared_period(int32_t asked, int32_t fundamental, int32_t min, int32_t max) {
-    if (fundamental <= 0) return min;
-    int32_t p = min;
-    while (p < asked && p + fundamental <= max) p += fundamental;
-    return p;
+    if (fundamental <= 0 || asked <= min) return min;
+    /* k steps: enough for asked, at most as many as fit under max (64-bit: no overflow) */
+    int64_t k = ((int64_t)asked - min + fundamental - 1) / fundamental;
+    const int64_t fit = max > min ? ((int64_t)max - min) / fundamental : 0;
+    if (k > fit) k = fit;
+    return (int32_t)(min + k * fundamental);
 }
 
 /* IOQ_BUS_* in order */

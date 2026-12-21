@@ -78,6 +78,7 @@ static const GUID ioq_IID_IMMDeviceEnumerator = {0xA95664D2, 0x9614, 0x4F35, {0x
 static const GUID ioq_IID_IAudioEndpointVolume = {0x5CDF2C82, 0x841E, 0x4546, {0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A}};
 static const GUID ioq_IID_IDeviceTopology = {0x2A07407E, 0x6497, 0x4A18, {0x97, 0x87, 0x32, 0xF7, 0x9B, 0xD0, 0xD9, 0x8F}};
 static const GUID ioq_IID_IMMNotificationClient = {0x7991EEC9, 0x7E89, 0x4D85, {0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0}};
+static const GUID ioq_IID_IAudioEndpointVolumeCallback = {0x657804FA, 0xD6AD, 0x4496, {0x8A, 0x60, 0x35, 0x27, 0x52, 0xAF, 0x4F, 0x89}};
 static const GUID ioq_IID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
 int64_t ioq_clock_ns(void) {
@@ -148,11 +149,6 @@ void ioq_p_wasapi_clock_close(void* clock) {
     free(w);
 }
 
-typedef struct {
-    IAudioEndpointVolume* v;
-    DWORD hw; /* ENDPOINT_HARDWARE_SUPPORT_*: what the device applies itself */
-} ioq_evol;
-
 static IMMDevice* get_device(const wchar_t* id, EDataFlow flow) {
     IMMDeviceEnumerator* en = NULL;
     IMMDevice* dev = NULL;
@@ -164,32 +160,20 @@ static IMMDevice* get_device(const wchar_t* id, EDataFlow flow) {
     return dev;
 }
 
-void* ioq_p_endpoint_volume_open(const void* wasapi_id) {
-    IMMDevice* dev = get_device((const wchar_t*)wasapi_id, eRender);
-    IAudioEndpointVolume* v = NULL;
-    ioq_evol* e = NULL;
-    if (!dev) return NULL;
-    if (SUCCEEDED(IMMDevice_Activate(dev, &ioq_IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void**)&v)) && v) {
-        e = (ioq_evol*)malloc(sizeof(ioq_evol));
-        if (e) {
-            e->v = v;
-            e->hw = 0;
-            if (FAILED(IAudioEndpointVolume_QueryHardwareSupport(v, &e->hw))) e->hw = 0;
-            v = NULL;
-        }
-    }
-    if (v) IAudioEndpointVolume_Release(v);
-    IMMDevice_Release(dev);
-    if (e && ioq_p_endpoint_volume_read(e) < 0) {
-        ioq_p_endpoint_volume_close(e);
-        return NULL;
-    }
-    return e;
-}
+/* an exclusive output's volume: read once at open, then kept by the endpoint's notifications
+ * (IAudioEndpointVolumeCallback, on a thread of the audio service's) in the stream's gain; the
+ * object lives as long as a reference to it (the endpoint holds one while it is registered) */
+typedef struct {
+    IAudioEndpointVolumeCallbackVtbl* vt;
+    volatile LONG ref;
+    IAudioEndpointVolume* v;
+    DWORD hw;                  /* ENDPOINT_HARDWARE_SUPPORT_*: what the device applies itself */
+    SRWLOCK lock;              /* target: a notification's store against the close */
+    volatile uint32_t* target; /* the stream's gain (float bits); NULL once closed */
+} ioq_evol;
 
-float ioq_p_endpoint_volume_read(void* h) {
-    ioq_evol* e = (ioq_evol*)h;
-    if (!e) return -1.0f;
+/* the gain now; -1 unreadable */
+static float evol_read(ioq_evol* e) {
     const int hw_vol = (e->hw & ENDPOINT_HARDWARE_SUPPORT_VOLUME) != 0, hw_mute = (e->hw & ENDPOINT_HARDWARE_SUPPORT_MUTE) != 0;
     float db = 0, scalar = 0;
     BOOL mute = FALSE;
@@ -199,11 +183,78 @@ float ioq_p_endpoint_volume_read(void* h) {
     return ioq_p_endpoint_gain(db, scalar, mute != FALSE, hw_vol, hw_mute);
 }
 
+/* the gain into the stream's, unless it is closed (unreadable: silent rather than loud) */
+static void evol_store(ioq_evol* e) {
+    const float g = evol_read(e);
+    AcquireSRWLockExclusive(&e->lock);
+    if (e->target) ioq_stf(e->target, g < 0 ? 0.0f : g);
+    ReleaseSRWLockExclusive(&e->lock);
+}
+
+static HRESULT STDMETHODCALLTYPE ev_qi(IAudioEndpointVolumeCallback* t, REFIID iid, void** out) {
+    if (IsEqualIID(iid, &ioq_IID_IUnknown) || IsEqualIID(iid, &ioq_IID_IAudioEndpointVolumeCallback)) {
+        *out = t;
+        InterlockedIncrement(&((ioq_evol*)t)->ref);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE ev_addref(IAudioEndpointVolumeCallback* t) { return (ULONG)InterlockedIncrement(&((ioq_evol*)t)->ref); }
+static ULONG STDMETHODCALLTYPE ev_release(IAudioEndpointVolumeCallback* t) {
+    ioq_evol* e = (ioq_evol*)t;
+    const LONG r = InterlockedDecrement(&e->ref);
+    if (r == 0) {
+        IAudioEndpointVolume_Release(e->v);
+        free(e);
+    }
+    return (ULONG)r;
+}
+static HRESULT STDMETHODCALLTYPE ev_notify(IAudioEndpointVolumeCallback* t, PAUDIO_VOLUME_NOTIFICATION_DATA d) {
+    (void)d; /* (its scalar and mute; the gain also needs the level in dB) */
+    evol_store((ioq_evol*)t);
+    return S_OK;
+}
+static IAudioEndpointVolumeCallbackVtbl ev_vtbl = {ev_qi, ev_addref, ev_release, ev_notify};
+
+void* ioq_p_endpoint_volume_open(const void* wasapi_id, volatile uint32_t* gain) {
+    IMMDevice* dev = get_device((const wchar_t*)wasapi_id, eRender);
+    IAudioEndpointVolume* v = NULL;
+    if (!dev) return NULL;
+    const HRESULT hr = IMMDevice_Activate(dev, &ioq_IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void**)&v);
+    IMMDevice_Release(dev);
+    if (FAILED(hr) || !v) return NULL;
+    ioq_evol* e = (ioq_evol*)calloc(1, sizeof(ioq_evol));
+    if (!e) {
+        IAudioEndpointVolume_Release(v);
+        return NULL;
+    }
+    e->vt = &ev_vtbl;
+    e->ref = 1;
+    e->v = v;
+    InitializeSRWLock(&e->lock);
+    if (FAILED(IAudioEndpointVolume_QueryHardwareSupport(v, &e->hw))) e->hw = 0;
+    const float g = evol_read(e);
+    if (g < 0 || FAILED(IAudioEndpointVolume_RegisterControlChangeNotify(v, (IAudioEndpointVolumeCallback*)e))) {
+        ev_release((IAudioEndpointVolumeCallback*)e);
+        return NULL;
+    }
+    ioq_stf(gain, g);
+    AcquireSRWLockExclusive(&e->lock);
+    e->target = gain;
+    ReleaseSRWLockExclusive(&e->lock);
+    evol_store(e); /* (a change between the read and the registration) */
+    return e;
+}
+
 void ioq_p_endpoint_volume_close(void* h) {
     ioq_evol* e = (ioq_evol*)h;
     if (!e) return;
-    IAudioEndpointVolume_Release(e->v);
-    free(e);
+    AcquireSRWLockExclusive(&e->lock);
+    e->target = NULL; /* (a notification still on its way stores nothing) */
+    ReleaseSRWLockExclusive(&e->lock);
+    IAudioEndpointVolume_UnregisterControlChangeNotify(e->v, (IAudioEndpointVolumeCallback*)e);
+    ev_release((IAudioEndpointVolumeCallback*)e);
 }
 
 static wchar_t* widen(const char* s) {
@@ -386,9 +437,6 @@ void ioq_p_unlock(ioq_lock* l) { ReleaseSRWLockExclusive((PSRWLOCK)l); }
 void* ioq_p_signal_new(void) { return CreateEventW(NULL, FALSE, FALSE, NULL); }
 void ioq_p_signal_set(void* s) { SetEvent((HANDLE)s); }
 void ioq_p_signal_wait(void* s, int ms) { WaitForSingleObject((HANDLE)s, ms < 0 ? INFINITE : (DWORD)ms); }
-void ioq_p_signal_free(void* s) {
-    if (s) CloseHandle((HANDLE)s);
-}
 
 /* the USB IDs in a device instance id ("USB\VID_F055&PID_57C0\...", upper case) */
 static void usb_ids(const char* did, int32_t* vid, int32_t* pid) {
@@ -510,8 +558,15 @@ typedef struct {
     IMMNotificationClientVtbl* vt;
     volatile LONG ref;
     volatile uint32_t* gens;
+    void* wake;
     IMMDeviceEnumerator* en;
 } ioq_watch;
+
+static void w_count(IMMNotificationClient* t, int which) {
+    ioq_watch* w = (ioq_watch*)t;
+    ioq_inc(w->gens + which);
+    ioq_p_signal_set(w->wake);
+}
 
 static HRESULT STDMETHODCALLTYPE w_qi(IMMNotificationClient* t, REFIID iid, void** out) {
     if (IsEqualIID(iid, &ioq_IID_IUnknown) || IsEqualIID(iid, &ioq_IID_IMMNotificationClient)) {
@@ -531,18 +586,18 @@ static ULONG STDMETHODCALLTYPE w_release(IMMNotificationClient* t) {
 /* (the console role's: miniaudio's default, and the one a stream on "" follows) */
 static HRESULT STDMETHODCALLTYPE w_default(IMMNotificationClient* t, EDataFlow flow, ERole role, LPCWSTR id) {
     (void)id;
-    if (role == eConsole && (flow == eRender || flow == eCapture)) ioq_inc(((ioq_watch*)t)->gens + (flow == eRender ? 0 : 1));
+    if (role == eConsole && (flow == eRender || flow == eCapture)) w_count(t, flow == eRender ? 0 : 1);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE w_state(IMMNotificationClient* t, LPCWSTR id, DWORD s) {
     (void)id;
     (void)s;
-    ioq_inc(((ioq_watch*)t)->gens + 2);
+    w_count(t, 2);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE w_added(IMMNotificationClient* t, LPCWSTR id) {
     (void)id;
-    ioq_inc(((ioq_watch*)t)->gens + 2);
+    w_count(t, 2);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE w_prop(IMMNotificationClient* t, LPCWSTR id, const PROPERTYKEY k) {
@@ -553,12 +608,13 @@ static HRESULT STDMETHODCALLTYPE w_prop(IMMNotificationClient* t, LPCWSTR id, co
 }
 static IMMNotificationClientVtbl w_vtbl = {w_qi, w_addref, w_release, w_state, w_added, w_added, w_default, w_prop};
 
-void* ioq_p_default_watch_start(volatile uint32_t* gens) {
+void* ioq_p_default_watch_start(volatile uint32_t* gens, void* wake) {
     ioq_watch* w = (ioq_watch*)calloc(1, sizeof(ioq_watch));
     if (!w) return NULL;
     w->vt = &w_vtbl;
     w->ref = 1;
     w->gens = gens;
+    w->wake = wake;
     if (FAILED(CoCreateInstance(&ioq_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &ioq_IID_IMMDeviceEnumerator, (void**)&w->en)) ||
         FAILED(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(w->en, (IMMNotificationClient*)w))) {
         if (w->en) IMMDeviceEnumerator_Release(w->en);
@@ -638,13 +694,10 @@ int ioq_p_wasapi_clock_read(void* clock, double rate, int64_t* pos_frames, int64
     return 0;
 }
 void ioq_p_wasapi_clock_close(void* clock) { (void)clock; }
-void* ioq_p_endpoint_volume_open(const void* wasapi_id) {
+void* ioq_p_endpoint_volume_open(const void* wasapi_id, volatile uint32_t* gain) {
     (void)wasapi_id;
+    (void)gain;
     return NULL;
-}
-float ioq_p_endpoint_volume_read(void* h) {
-    (void)h;
-    return -1.0f;
 }
 void ioq_p_endpoint_volume_close(void* h) { (void)h; }
 int ioq_p_output_sessions_active(const char* endpoint_id) {
@@ -756,13 +809,6 @@ void ioq_p_signal_wait(void* h, int ms) {
     pthread_mutex_unlock(&s->m);
 }
 
-void ioq_p_signal_free(void* h) {
-    ioq_sig* s = (ioq_sig*)h;
-    if (!s) return;
-    pthread_cond_destroy(&s->c);
-    pthread_mutex_destroy(&s->m);
-    free(s);
-}
 
 uint32_t ioq_p_thread_id(void) { return (uint32_t)(uintptr_t)pthread_self(); }
 
@@ -914,11 +960,19 @@ int ioq_p_ca_latency(uint32_t device_object_id, int input, int32_t* buffer_frame
     return 1;
 }
 
+/* one listener per watched property: its count and the thread to wake */
+typedef struct {
+    volatile uint32_t* gen;
+    void* wake;
+} ioq_watched;
+
 static OSStatus watch_changed(AudioObjectID obj, UInt32 n, const AudioObjectPropertyAddress* a, void* user) {
     (void)obj;
     (void)n;
     (void)a;
-    ioq_inc((volatile uint32_t*)user);
+    const ioq_watched* w = (const ioq_watched*)user;
+    ioq_inc(w->gen);
+    ioq_p_signal_set(w->wake);
     return noErr;
 }
 
@@ -927,19 +981,28 @@ static const AudioObjectPropertyAddress kWatched[3] = {{kAudioHardwarePropertyDe
                                                        {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, 0},
                                                        {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, 0}};
 
-void ioq_p_default_watch_stop(void* w) {
-    if (!w) return;
-    for (int i = 0; i < 3; i++) AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kWatched[i], watch_changed, (void*)((volatile uint32_t*)w + i));
+/* (static: one watch at a time, and a listener's call still on its way after the removal finds
+   it, with a count and a signal that outlive every init) */
+static ioq_watched g_watched[3];
+
+static void watch_remove(int n) {
+    for (int k = 0; k < n; k++) AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kWatched[k], watch_changed, &g_watched[k]);
 }
 
-void* ioq_p_default_watch_start(volatile uint32_t* gens) {
+void ioq_p_default_watch_stop(void* w) {
+    if (w) watch_remove(3);
+}
+
+void* ioq_p_default_watch_start(volatile uint32_t* gens, void* wake) {
     for (int i = 0; i < 3; i++) {
-        if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &kWatched[i], watch_changed, (void*)(gens + i)) != noErr) {
-            for (int k = 0; k < i; k++) AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kWatched[k], watch_changed, (void*)(gens + k));
+        g_watched[i].gen = gens + i;
+        g_watched[i].wake = wake;
+        if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &kWatched[i], watch_changed, &g_watched[i]) != noErr) {
+            watch_remove(i);
             return NULL;
         }
     }
-    return (void*)gens;
+    return g_watched;
 }
 
 /* AVCaptureDevice through the Objective-C runtime (this library is C). */
@@ -1016,8 +1079,9 @@ int ioq_p_bus(const void* native_id, const char* name, int capture, int32_t* vid
     return IOQ_BUS_UNKNOWN;
 }
 
-void* ioq_p_default_watch_start(volatile uint32_t* gens) {
+void* ioq_p_default_watch_start(volatile uint32_t* gens, void* wake) {
     (void)gens;
+    (void)wake;
     return NULL;
 }
 void ioq_p_default_watch_stop(void* w) { (void)w; }

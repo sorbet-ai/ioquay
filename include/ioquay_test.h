@@ -44,8 +44,9 @@ IOQ_API ioq_stream* ioq_test_stream_open(const ioq_stream_config* c, const ioq_c
  * service thread, then ramped over the next buffer). */
 IOQ_API void ioq_test_stream_volume(ioq_stream* s, int32_t on, float volume);
 /* The system's default output as fake endpoints see it: a fake output opened on "" is this id
- * ("fake-endpoint" at ioq_init), and a call is the default changing to it, as the system's watch
- * reports it: a stream on "" follows it (on the service thread; returns once it is set). */
+ * ("fake-endpoint" at ioq_init; "": there is none, the open fails IOQ_ERR_NOT_FOUND), and a call is
+ * the default changing to it, as the system's watch reports it: a stream on "" follows it (on the
+ * service thread; returns once it is set). */
 IOQ_API void ioq_test_default_output(const char* id);
 /* The stream's device fails, as when it is unplugged (its stopped notification); storm 1: a glitch
  * storm asked for a reopen just before. (On the service thread; the stream's upkeep sees it next.) */
@@ -58,6 +59,8 @@ IOQ_API void ioq_test_stream_fail(ioq_stream* s, int32_t storm);
 IOQ_API void ioq_test_late_buffers(int32_t late_us, int32_t every_n, int32_t output);
 /* The null input gives a sine of hz at amplitude on every channel instead of silence. hz 0: silence. */
 IOQ_API void ioq_test_input(float hz, float amplitude);
+/* The service thread's passes since ioq_init (each time it woke): it sleeps while no stream runs. */
+IOQ_API uint32_t ioq_test_service_passes(void);
 
 /* The self-test: the timing, the policy, the event log and sessions on null devices and fake
  * endpoints. Writes a report (lines) into report; returns the failures. Not while the app uses the

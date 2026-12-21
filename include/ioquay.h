@@ -108,9 +108,11 @@ IOQ_API int32_t ioq_backend(void); /* -1 when not initialised */
 IOQ_API uint32_t ioq_enumerate(void);
 IOQ_API int32_t ioq_device_count(int32_t capture);
 IOQ_API int32_t ioq_device_get(int32_t capture, int32_t i, ioq_device* out); /* IOQ_OK, IOQ_ERR_BAD_ARG, IOQ_ERR_NOT_INITIALISED */
-/* 1: the system's default output changed since the last call (a stream on "" follows it itself) */
+/* 1: the system's default output changed since the last call (a stream on "" follows it itself).
+ * Windows and macOS: Linux has no watch of the default (ALSA has none), so there it stays 0. */
 IOQ_API int32_t ioq_default_changed(void);
-/* 1: a device came or went since the last call (Windows, macOS; enumerate again to see which) */
+/* 1: a device came or went since the last call (Windows and macOS, as above; enumerate again to see
+ * which) */
 IOQ_API int32_t ioq_devices_changed(void);
 
 /* ---------------------------------------------------------------- streams */
@@ -118,7 +120,9 @@ IOQ_API int32_t ioq_devices_changed(void);
 typedef struct ioq_stream_config {
     int32_t capture;          /* 1 an input, 0 an output */
     char device[256];         /* a device's id or exact name; "" the system's default: when that changes to
-                                 another device, the stream is opened again on it (IOQ_EV_REOPEN a 4) */
+                                 another device, the stream is opened again on it (IOQ_EV_REOPEN a 4),
+                                 also when it is on no device then (it failed, or was lost); Windows
+                                 and macOS (see ioq_default_changed) */
     int32_t period;           /* frames: exclusive, the device buffer asked (0: the device's smallest);
                                  shared, the period asked (the system may round it) */
     int32_t exclusive;        /* 1: exclusive mode asked (Windows); the policy may refuse it: excl_result says why */
@@ -129,8 +133,9 @@ typedef struct ioq_stream_config {
     int32_t reopen_on_storm;  /* 1: more than 3 glitches within 1 s open the stream again (at most every 3 s) */
     int32_t keep_running;     /* 1: when the device fails or goes away, the callback keeps being called in
                                  real time without it (state IOQ_STREAM_FAILED) until the stream is closed */
-    int32_t learned;          /* the policy's memory for this device from an earlier stream (status.learned):
-                                 frames, -1 shared only, 0 nothing */
+    int32_t learned;          /* the policy's memory for the device the stream opens first, from an earlier
+                                 stream (status.learned): frames, -1 shared only, 0 nothing; another
+                                 device it moves to (a stream on "") starts with nothing */
     int32_t whole_buffers;    /* 1: a callback per device buffer (miniaudio's noFixedSizedCallback), 0 fixed periods */
     int32_t null_device;      /* 1: a null device (no sound, real timing: an app without a device), whatever the backend */
     int32_t paused;           /* 1: opened, not started: ioq_stream_start starts it (the app sets up what the
@@ -223,7 +228,9 @@ typedef struct ioq_stream_status {
     int32_t state, error, os_result; /* IOQ_STREAM_*, IOQ_ERR_*, miniaudio's code of a failure (ma_result: the
                                         system's own is miniaudio's to map; 0 for this library's own errors) */
     int32_t capture;
-    char device_id[256], device_name[256]; /* what opened ("" none) */
+    char device_id[256], device_name[256]; /* what opened, as the fields below to stream_latency_us,
+                                              and bus; LOST: the device lost. FAILED: "" and 0 (the
+                                              timing: keep_running's null device's) */
     int32_t rate, channels, bits, exclusive; /* bits: the device's format, 16, 24, 32, -32 (float) */
     int32_t period;          /* frames per wake-up (exclusive: the device buffer) */
     int32_t buffer;          /* the device buffer, frames */
@@ -237,7 +244,8 @@ typedef struct ioq_stream_status {
     float volume;            /* the output volume this library applies: an exclusive output's system volume, 1 else */
     int32_t clock;           /* 1: the output reports where it plays (dev_pos / dev_us) */
     int32_t rt;              /* IOQ_RT_* of the device thread */
-    uint32_t callbacks, glitches, late, slow, stalls, failures, recoveries;
+    uint32_t callbacks, glitches, late, slow, stalls, failures; /* failures: devices lost while running */
+    uint32_t recoveries;     /* times it opened again by itself (each an IOQ_EV_REOPEN) */
     uint32_t discontinuities; /* input: packets the system flagged (IOQ_BLOCK_DISCONTINUITY) */
     uint32_t nominal_us, max_gap_us, recent_gap_us, burst, burst_max; /* burst timing (ioq_timing) */
     float ahead;             /* output: frames from what plays to a callback's first frame (smoothed; 0 unknown) */
@@ -255,9 +263,10 @@ IOQ_API int32_t ioq_stream_status_get(ioq_stream* s, ioq_stream_status* out); /*
 #define IOQ_EV_STALL 3    /* no wake-up for 200 ms */
 #define IOQ_EV_FAILED 4   /* the device failed, would not open, or went away. a: miniaudio's ma_result (0: the
                              error is this library's own), b: IOQ_ERR_* */
-#define IOQ_EV_REOPEN 5   /* opened again by itself. a: 1 a glitch storm, 2 the policy, 3 at once after its device
-                             failed (keep_running), 4 the system's default moved (a stream on ""); b: the
-                             policy's learned frames */
+#define IOQ_EV_REOPEN 5   /* opened again by itself, logged once it opened (after its IOQ_EV_OPEN; an open
+                             that fails logs IOQ_EV_FAILED instead). a: 1 a glitch storm, 2 the policy, 3 at
+                             once after its device failed (keep_running), 4 the system's default moved (a
+                             stream on ""); b: the policy's learned frames */
 #define IOQ_EV_OPEN 6     /* a: buffer frames, b: 1 exclusive, c: rate */
 #define IOQ_EV_RT 7       /* a: IOQ_RT_* of the device thread */
 #define IOQ_EV_POLICY 8   /* the Bluetooth policy stepped. a: new frames (-1: shared), b: the frames that glitched */
@@ -267,7 +276,8 @@ typedef struct ioq_event {
     int32_t type;   /* IOQ_EV_* */
     int32_t stream; /* the stream's number (ioq_stream_number) */
     int32_t capture;
-    int64_t t_us;   /* ioq_clock_us */
+    int64_t t_us;   /* ioq_clock_us when it happened (a device thread's event: when that thread saw it);
+                       seq orders the log as it was drained, so t_us can go back across streams */
     int32_t a, b, c;
     int32_t reserved;
 } ioq_event;
@@ -288,7 +298,8 @@ IOQ_API void ioq_mic_request(void);
 /* Windows: other programs' active sessions on that output (id or name; "" the default); -1 unknown. */
 IOQ_API int32_t ioq_output_sessions_active(const char* device);
 /* The service thread's and the process's real-time setup (Windows): IOQ_RT_* of the service
- * thread; 1 while timeBeginPeriod(1) is held; 1 when the process asked not to be throttled. */
+ * thread; 1 while timeBeginPeriod(1) is held (while a stream has a device open, its own or a null
+ * one); 1 when the process asked not to be throttled. */
 IOQ_API void ioq_rt_info(int32_t* service_rt, int32_t* timer_1ms, int32_t* power_throttling_off);
 /* CPU time of the calling thread (us, wraps), for measurements of a callback's thread. Windows
  * counts it in the scheduler's ticks (15.6 ms): differences over seconds, not over a callback. */
@@ -297,7 +308,7 @@ IOQ_API uint32_t ioq_thread_cpu_us(void);
 /* ---------------------------------------------------------------- the policy, as functions (tests, apps) */
 
 /* WASAPI's IAudioClient3 rule: the smallest engine period min + k * fundamental at least `asked`
- * (or the largest there is). */
+ * (or the largest there is, at most max; min when fundamental <= 0). */
 IOQ_API int32_t ioq_shared_period(int32_t asked, int32_t fundamental, int32_t min, int32_t max);
 /* The exclusive buffer to open with: asked (0: the device's smallest), at least 16 and the device's
  * smallest; a Bluetooth device's at least its default period and what it learned. */
